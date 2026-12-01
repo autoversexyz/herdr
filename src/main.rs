@@ -11,6 +11,7 @@ const NESTED_HERDR_MESSAGES: [&str; 6] = [
     "recursion detected. base case not found. aborting.",
 ];
 
+mod acp_permission;
 mod agent_resume;
 mod agent_view_eval;
 mod api;

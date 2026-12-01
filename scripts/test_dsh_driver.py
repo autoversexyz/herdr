@@ -50,6 +50,10 @@ for line in sys.stdin:
         elif text == 'ask':
             waiting=ident
             send(dict(id='permission-'+str(ident),method='session/request_permission',params=dict(sessionId='fixture',toolCall=dict(title='fixture permission'),options=[dict(optionId='yes',kind='allow_once'),dict(optionId='no',kind='reject_once')])) )
+        elif text == 'ask-id':
+            waiting=ident
+            send(dict(method='session/update',params=dict(sessionId='fixture',update=dict(sessionUpdate='tool_call',toolCallId='call_1',title='Commit the fix',kind='execute',rawInput=dict(command='git commit -m fix')))))
+            send(dict(id='permission-'+str(ident),method='session/request_permission',params=dict(sessionId='fixture',toolCall=dict(toolCallId='call_1'),options=[dict(optionId='yes',name='Allow once',kind='allow_once'),dict(optionId='always',name='Always allow',kind='allow_always'),dict(optionId='no',name='Reject',kind='reject_once')])))
         elif text == 'delay':
             waiting=ident
         else:
@@ -139,6 +143,12 @@ class DriverTests(unittest.TestCase):
     def send(self,text):
         os.write(self.master,b'\x1b[200~'+text.encode()+b'\x1b[201~\r')
 
+    def paste(self,text):
+        os.write(self.master,b'\x1b[200~'+text.encode()+b'\x1b[201~')
+
+    def last_answer(self):
+        return self.state().get('last_permission_answer') or {}
+
     def test_multiline_prompt_and_settlement_are_not_terminal_echo(self):
         self.start()
         self.until(lambda:b'dsh> ' in self.output)
@@ -163,6 +173,52 @@ class DriverTests(unittest.TestCase):
         os.write(self.master,b'2')
         self.until(lambda:self.state().get('last_assistant_text')=='permission no')
         self.assertEqual(self.state()['lifecycle'],'idle')
+
+    def test_pending_permission_is_published_and_answered_only_by_identity(self):
+        self.start();self.until(lambda:b'dsh> ' in self.output)
+        self.send('ask-id')
+        self.until(lambda:self.state().get('lifecycle')=='blocked')
+        state=self.state()
+        pending=state['pending_permission']
+        self.assertEqual(state['pending_permission_count'],1)
+        self.assertEqual(os.stat(self.journal).st_mode&0o777,0o600)
+        self.assertEqual((pending['tool_call_id'],pending['title'],pending['kind'],pending['input']),
+            ('call_1','Commit the fix','execute','git commit -m fix'))
+        self.assertEqual([(o['key'],o['option_id'],o['name']) for o in pending['options']],
+            [('1','yes','Allow once'),('2','no','Reject')])
+        self.assertEqual(len(pending['digest']),64)
+        self.until(lambda:b'Permission requested: Commit the fix (execute)' in self.output
+            and b'1. Allow once' in self.output and b'2. Reject' in self.output)
+        answer=dict(herdr_permission_answer=1,tool_call_id='call_1',digest=pending['digest'],option_id='yes')
+        for field,value,reason in (('tool_call_id','call_2','tool_call_mismatch'),
+                ('digest','0'*64,'digest_mismatch'),('option_id','always','option_mismatch')):
+            self.paste(json.dumps({**answer,field:value}))
+            self.until(lambda:self.last_answer().get('reason')==reason)
+            self.assertEqual(self.state()['lifecycle'],'blocked')
+            self.assertEqual(self.state()['pending_permission']['digest'],pending['digest'])
+        self.assertFalse(any(str(v.get('id')).startswith('permission-') for v in self.calls()))
+        self.paste(json.dumps(answer))
+        self.until(lambda:self.state().get('last_assistant_text')=='permission yes')
+        self.assertIsNone(self.state()['pending_permission'])
+        self.assertEqual(self.state()['pending_permission_count'],0)
+        self.assertEqual(self.last_answer().get('source'),'identity')
+        # After the turn the answer is refused and never becomes prompt text.
+        self.paste(json.dumps(answer))
+        self.until(lambda:self.last_answer().get('reason')=='no_active_turn')
+        self.send('hello')
+        self.until(lambda:self.state().get('last_assistant_text')=='reply: hello')
+        prompts=[v for v in self.calls() if v.get('method')=='session/prompt']
+        self.assertEqual(prompts[-1]['params']['prompt'][0]['text'],'hello')
+        self.assertEqual(len([v for v in self.calls() if str(v.get('id')).startswith('permission-')]),1)
+
+    def test_a_digit_still_answers_an_identified_request(self):
+        self.start();self.until(lambda:b'dsh> ' in self.output)
+        self.send('ask-id')
+        self.until(lambda:self.state().get('lifecycle')=='blocked')
+        os.write(self.master,b'1')
+        self.until(lambda:self.state().get('last_assistant_text')=='permission yes')
+        self.assertEqual(self.last_answer().get('source'),'key')
+        self.assertIsNone(self.state()['pending_permission'])
 
     def test_cancel_does_not_resend_work(self):
         self.start();self.until(lambda:b'dsh> ' in self.output)

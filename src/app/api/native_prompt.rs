@@ -9,7 +9,8 @@ use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use sha2::{Digest, Sha256};
 
 use super::responses::{encode_error, encode_error_body, encode_success};
-use crate::api::schema::{AgentPromptAnswerParams, AgentStatus, ResponseResult};
+use crate::acp_permission;
+use crate::api::schema::{AgentInfo, AgentPromptAnswerParams, AgentStatus, ResponseResult};
 use crate::app::agents::runtime_hosts_agent;
 use crate::app::App;
 use crate::detect::{manifest::after_last_horizontal_rule, Agent};
@@ -201,6 +202,54 @@ fn confirm_trust_selection(
     send_prompt_key(runtime, seq, KeyCode::Enter)
 }
 
+/// The pending ACP request a blocked DSH driver published for this native
+/// session, provided the pane shows exactly its keyed options.
+fn published_permission(
+    agent: &AgentInfo,
+    conversation: bool,
+    screen: &str,
+) -> Result<serde_json::Value, (&'static str, String)> {
+    let Some(session) = agent.agent_session.as_ref().filter(|_| conversation) else {
+        let message = "DSH permission answers require an established conversation";
+        return Err(("native_prompt_unsupported", message.into()));
+    };
+    let permission = match acp_permission::load_dsh_pending(&session.value) {
+        Ok(permission) => permission,
+        Err(reason) => {
+            let message = format!("no published DSH permission request: {reason}");
+            return Err(("native_prompt_unavailable", message));
+        }
+    };
+    if numbered_options(screen) != Some(acp_permission::answer_choices(&permission)) {
+        let message = "the pane does not show the published DSH request; inspect again";
+        return Err(("native_prompt_changed", message.into()));
+    }
+    Ok(permission)
+}
+
+/// One bracketed paste carries the request's identity and the chosen option
+/// id. The driver refuses it unless it names its exact front request.
+fn send_permission_answer(
+    runtime: &TerminalRuntime,
+    permission: &serde_json::Value,
+    index: usize,
+    seq: u64,
+) -> Result<(), (&'static str, io::Error)> {
+    // Unbracketed text would reach the driver as keys, digits included.
+    if !runtime.bracketed_paste_enabled() {
+        let err = io::Error::other("DSH driver has not enabled bracketed paste");
+        return Err(("native_prompt_unsupported", err));
+    }
+    let Some(answer) = acp_permission::answer_for_option(permission, index) else {
+        let err = io::Error::other("option has no published identity");
+        return Err(("invalid_option", err));
+    };
+    let paste = format!("\x1b[200~{answer}\x1b[201~");
+    runtime
+        .send_if_content_unchanged(seq, Bytes::from(paste))
+        .map_err(|err| ("native_prompt_not_sent", err))
+}
+
 fn answer_trust_menu(
     runtime: &TerminalRuntime,
     menu: &TrustMenu<'_>,
@@ -294,12 +343,24 @@ impl App {
         // above the modal is not part of the displayed decision, but remains
         // covered by the full-screen fingerprint and final content guard.
         let screen = after_last_horizontal_rule(&full_screen);
+        // DSH publishes its pending ACP request and is answered by identity,
+        // never by a digit, so a menu read from the screen alone is not enough.
+        let permission = if expected_agent == Agent::Dsh {
+            match published_permission(&agent, conversation, screen) {
+                Ok(permission) => Some(permission),
+                Err((code, message)) => return encode_error(id, code, message),
+            }
+        } else {
+            None
+        };
         let trust_menu = if startup {
             TrustMenu::parse(expected_agent, &full_screen, screen)
         } else {
             None
         };
-        let choices = if let Some(menu) = &trust_menu {
+        let choices = if let Some(permission) = &permission {
+            acp_permission::answer_choices(permission)
+        } else if let Some(menu) = &trust_menu {
             menu.options()
         } else if let Some(choices) = numbered_options(screen) {
             choices
@@ -317,8 +378,12 @@ impl App {
             "native_session": agent.agent_session,
             "state_change_seq": agent.state_change_seq
         });
-        let evidence = serde_json::json!([binding, full_screen]).to_string();
-        let fingerprint = format!("{:x}", Sha256::digest(evidence.as_bytes()));
+        // A DSH fingerprint also binds the published request and its digest.
+        let evidence = match &permission {
+            Some(permission) => serde_json::json!([binding, full_screen, permission]),
+            None => serde_json::json!([binding, full_screen]),
+        };
+        let fingerprint = format!("{:x}", Sha256::digest(evidence.to_string().as_bytes()));
         let mut input_queued = false;
         if let Some(option) = &params.option {
             if params.expected_prompt.as_deref() != Some(fingerprint.as_str()) {
@@ -338,7 +403,9 @@ impl App {
                     "option is not an explicit key in this prompt",
                 );
             };
-            let result = if let Some(menu) = trust_menu {
+            let result = if let Some(permission) = &permission {
+                send_permission_answer(runtime, permission, index, seq)
+            } else if let Some(menu) = trust_menu {
                 answer_trust_menu(runtime, &menu, index, seq)
             } else {
                 let key = KeyCode::Char(char::from(option.as_bytes()[0]));
@@ -439,6 +506,148 @@ mod tests {
 
     fn request(app: &mut App, params: AgentPromptAnswerParams) -> serde_json::Value {
         serde_json::from_str(&app.handle_agent_prompt_answer("prompt".into(), params)).unwrap()
+    }
+
+    const DSH_SESSION: &str = "dsh-session-1";
+
+    fn dsh_option(id: &str, name: &str, kind: &str) -> serde_json::Value {
+        serde_json::json!({"optionId":id,"name":name,"kind":kind})
+    }
+
+    fn dsh_record(turn_id: u64) -> serde_json::Value {
+        let tool_call = serde_json::json!({"toolCallId":"call_1","title":"Commit the fix",
+            "kind":"execute","rawInput":{"command":"git commit -m fix"}});
+        let options = [
+            dsh_option("allow", "Allow once", "allow_once"),
+            dsh_option("deny", "Reject", "reject_once"),
+        ];
+        let request = serde_json::json!({"id":"permission-7","params":{"sessionId":DSH_SESSION,
+            "toolCall":tool_call,"options":options}});
+        acp_permission::pending_record(DSH_SESSION, Some(turn_id), &request, None, 1.0)
+    }
+
+    /// Writes the launch record and a blocked journal, as the DSH driver does.
+    fn publish_dsh_record(root: &Path, record: &serde_json::Value) {
+        let launch = acp_permission::dsh_launch_record(DSH_SESSION);
+        std::fs::create_dir_all(launch.parent().unwrap()).unwrap();
+        let journal = root.join("herdr-dsh.json");
+        let launch_record = serde_json::json!({"session_id":DSH_SESSION,"journal":journal});
+        std::fs::write(launch, launch_record.to_string()).unwrap();
+        let snapshot = serde_json::json!({"native_id":DSH_SESSION,"lifecycle":"blocked",
+            "pending_permission":record});
+        std::fs::write(journal, snapshot.to_string()).unwrap();
+    }
+
+    fn dsh_fixture(screen: &str) -> (App, AgentPromptAnswerParams, mpsc::Receiver<Bytes>) {
+        let (_tx, rx) = mpsc::unbounded_channel();
+        let mut app = App::new(
+            &Config::default(),
+            crate::app::AppPolicy::TEST,
+            None,
+            rx,
+            crate::api::EventHub::default(),
+        );
+        app.state.workspaces = vec![Workspace::test_new("dsh")];
+        app.state.ensure_test_terminals();
+        let pane_id = app.state.workspaces[0].tabs[0].root_pane;
+        let terminal_id = app.state.workspaces[0].tabs[0].panes[&pane_id]
+            .attached_terminal_id
+            .clone();
+        let terminal = app.state.terminals.get_mut(&terminal_id).unwrap();
+        terminal.set_agent_name("dsh-fixture".into());
+        terminal.set_detected_state(Some(Agent::Dsh), AgentState::Blocked);
+        terminal.set_persisted_agent_session(crate::agent_resume::PersistedAgentSession {
+            source: "herdr:dsh".into(),
+            agent: "dsh".into(),
+            session_ref: crate::agent_resume::AgentSessionRef::id(DSH_SESSION).unwrap(),
+        });
+        let (runtime, input) = TerminalRuntime::test_with_channel(100, 24);
+        runtime.test_process_pty_bytes(screen.as_bytes());
+        app.state.insert_test_runtime(pane_id, runtime);
+        let read = AgentPromptAnswerParams {
+            target: "dsh-fixture".into(),
+            terminal_id: None,
+            option: None,
+            expected_prompt: None,
+        };
+        (app, read, input)
+    }
+
+    #[test]
+    fn dsh_render_reads_back_as_exactly_the_published_options() {
+        let record = dsh_record(7);
+        let rendered = acp_permission::render_lines(&record).join("\n");
+        let screen = format!("[tool] Commit the fix\n{rendered}\n");
+        let region = after_last_horizontal_rule(&screen);
+        let heading = "Permission requested: Commit the fix (execute)\n";
+        assert!(region.starts_with(heading));
+        assert_eq!(
+            numbered_options(region),
+            Some(acp_permission::answer_choices(&record))
+        );
+    }
+
+    #[tokio::test]
+    async fn dsh_permission_answer_pastes_only_the_published_identity() {
+        let _guard = crate::config::test_config_env_lock().lock().unwrap();
+        let name = format!("herdr-dsh-answer-{}", std::process::id());
+        let root = std::env::temp_dir().join(name);
+        let previous = std::env::var_os("XDG_STATE_HOME");
+        std::env::set_var("XDG_STATE_HOME", &root);
+        let record = dsh_record(7);
+        let rendered = acp_permission::render_lines(&record).join("\r\n");
+        let screen = format!("\x1b[?2004h[tool] Commit the fix\r\n{rendered}\r\n");
+        let (mut app, read, mut input) = dsh_fixture(&screen);
+        let pane_id = app.state.workspaces[0].tabs[0].root_pane;
+
+        // A numbered menu on screen is never enough without a published request.
+        let value = request(&mut app, read.clone());
+        assert_eq!(value["error"]["code"], "native_prompt_unavailable");
+        let mut renamed = record.clone();
+        renamed["options"][1]["name"] = serde_json::json!("Deny");
+        publish_dsh_record(&root, &renamed);
+        let value = request(&mut app, read.clone());
+        assert_eq!(value["error"]["code"], "native_prompt_changed");
+
+        publish_dsh_record(&root, &record);
+        let value = request(&mut app, read.clone());
+        let prompt = &value["result"]["prompt"];
+        let allow = serde_json::json!({"key": "1", "label": "Allow once"});
+        let reject = serde_json::json!({"key": "2", "label": "Reject"});
+        assert_eq!(prompt["options"], serde_json::json!([allow, reject]));
+        let answer = AgentPromptAnswerParams {
+            option: Some("1".into()),
+            expected_prompt: Some(prompt["fingerprint"].as_str().unwrap().into()),
+            ..read
+        };
+
+        // A later request with the same screen has another digest.
+        publish_dsh_record(&root, &dsh_record(8));
+        let value = request(&mut app, answer.clone());
+        assert_eq!(value["error"]["code"], "native_prompt_changed");
+        assert!(input.try_recv().is_err());
+
+        publish_dsh_record(&root, &record);
+        let runtime = app.lookup_runtime_sender(0, pane_id).unwrap();
+        runtime.test_process_pty_bytes(b"\x1b[?2004l");
+        let value = request(&mut app, answer.clone());
+        assert_eq!(value["error"]["code"], "native_prompt_unsupported");
+        assert!(input.try_recv().is_err());
+
+        let runtime = app.lookup_runtime_sender(0, pane_id).unwrap();
+        runtime.test_process_pty_bytes(b"\x1b[?2004h");
+        let value = request(&mut app, answer);
+        assert_eq!(value["result"]["prompt"]["input_queued"], true);
+        let identity = acp_permission::answer_for_option(&record, 0).unwrap();
+        let expected = format!("\x1b[200~{identity}\x1b[201~");
+        assert_eq!(input.try_recv().unwrap(), Bytes::from(expected));
+        assert!(input.try_recv().is_err());
+
+        match previous {
+            Some(value) => std::env::set_var("XDG_STATE_HOME", value),
+            None => std::env::remove_var("XDG_STATE_HOME"),
+        }
+        let _ = std::fs::remove_dir_all(root);
     }
 
     #[tokio::test]

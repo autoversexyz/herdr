@@ -15,6 +15,8 @@ use crossterm::{execute, terminal};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
+use crate::acp_permission as acp;
+
 const MAX_FRAME: usize = 1024 * 1024;
 const MAX_TEXT: usize = 128 * 1024;
 const CONTROL_TIMEOUT: Duration = Duration::from_secs(45);
@@ -180,6 +182,12 @@ impl Drop for Acp {
     }
 }
 
+/// A queued ACP permission request and its bounded journal record.
+struct PendingPermission {
+    request: Value,
+    record: Value,
+}
+
 struct Driver {
     acp: Acp,
     interactive: bool,
@@ -188,7 +196,9 @@ struct Driver {
     session: String,
     journal: Option<PathBuf>,
     snapshot: Value,
-    permissions: VecDeque<Value>,
+    permissions: VecDeque<PendingPermission>,
+    tool_calls: VecDeque<(String, Value)>,
+    turn: Option<u64>,
     reply: String,
     reply_truncated: bool,
     prompt: Option<(String, f64)>,
@@ -203,8 +213,11 @@ impl Driver {
             session: String::new(),
             journal: None,
             snapshot: json!({"protocol":1,"source":"herdr:dsh","cwd":std::env::current_dir()?,
-                "driver_pid":std::process::id(),"lifecycle":"unknown","background_count":null}),
+                "driver_pid":std::process::id(),"lifecycle":"unknown","background_count":null,
+                "pending_permission":null,"pending_permission_count":0}),
             permissions: VecDeque::new(),
+            tool_calls: VecDeque::new(),
+            turn: None,
             reply: String::new(),
             reply_truncated: false,
             prompt: None,
@@ -305,7 +318,14 @@ impl Driver {
                 ));
             }
             if self.interactive && event::poll(Duration::ZERO)? {
-                if let Event::Key(key) = event::read()? {
+                let input = event::read()?;
+                // Pastes never act as keys; only an identity answer is read.
+                if let Event::Paste(text) = &input {
+                    if let Some(answer) = acp::parse_answer(text) {
+                        self.permission_answer(answer)?;
+                    }
+                }
+                if let Event::Key(key) = input {
                     if key.kind != event::KeyEventKind::Press {
                         continue;
                     }
@@ -363,6 +383,10 @@ impl Driver {
                         if let Some(title) = update["title"].as_str() {
                             println!("\r\n[tool] {}\r", safe_text(title));
                         }
+                        acp::remember_tool_call(&mut self.tool_calls, update);
+                    }
+                    Some("tool_call_update") => {
+                        acp::remember_tool_call(&mut self.tool_calls, update);
                     }
                     _ => {}
                 }
@@ -374,7 +398,14 @@ impl Driver {
                 if self.permissions.len() >= 16 {
                     return Err(invalid("too many pending permission requests"));
                 }
-                self.permissions.push_back(frame);
+                let tool_call_id = &frame["params"]["toolCall"]["toolCallId"];
+                let known = acp::known_tool_call(&self.tool_calls, tool_call_id);
+                let record = acp::pending_record(&self.session, self.turn, &frame, known, now());
+                self.permissions.push_back(PendingPermission {
+                    request: frame,
+                    record,
+                });
+                self.sync_pending();
                 self.report("blocked")?;
                 self.show_permission();
             }
@@ -385,19 +416,30 @@ impl Driver {
         }
         Ok(())
     }
+    /// Mirrors the front request into the journal snapshot; callers save it.
+    fn sync_pending(&mut self) {
+        let front = self.permissions.front();
+        self.snapshot["pending_permission"] = front.map_or(Value::Null, |p| p.record.clone());
+        self.snapshot["pending_permission_count"] = json!(self.permissions.len());
+    }
+    /// A settled turn takes its permission requests and tool calls with it.
+    fn settle_turn(&mut self) {
+        self.turn = None;
+        self.permissions.clear();
+        self.tool_calls.clear();
+        self.sync_pending();
+    }
     fn show_permission(&self) {
-        if let Some(request) = self.permissions.front() {
-            println!(
-                "\r\nPermission: {}\r\n1 Allow once   2 Reject\r",
-                safe_text(&request["params"]["toolCall"].to_string())
-            );
+        if let Some(pending) = self.permissions.front() {
+            let lines = acp::render_lines(&pending.record);
+            println!("\r\n{}\r", lines.join("\r\n"));
         }
     }
     fn permission_choice(&mut self, choice: char) -> io::Result<()> {
         if !matches!(choice, '1' | '2') {
             return Ok(());
         }
-        let Some(request) = self.permissions.front() else {
+        let Some(pending) = self.permissions.front() else {
             return Ok(());
         };
         let kind = if choice == '1' {
@@ -405,7 +447,7 @@ impl Driver {
         } else {
             "reject_once"
         };
-        let option = request["params"]["options"]
+        let option = pending.request["params"]["options"]
             .as_array()
             .and_then(|options| options.iter().find(|v| v["kind"] == kind));
         let outcome = match option.and_then(|o| o["optionId"].as_str()) {
@@ -413,15 +455,56 @@ impl Driver {
             None if choice == '2' => json!({"outcome":"cancelled"}),
             None => return Ok(()),
         };
+        self.answer_front(outcome, "key")
+    }
+    /// Sends the outcome for the front request, records it, and shows the next.
+    fn answer_front(&mut self, outcome: Value, source: &str) -> io::Result<()> {
+        let Some(pending) = self.permissions.front() else {
+            return Ok(());
+        };
+        let id = pending.request["id"].clone();
+        let answered = json!({"status":"sent","source":source,"request_id":id,
+            "tool_call_id":pending.record["tool_call_id"],"digest":pending.record["digest"],
+            "outcome":outcome,"at":now()});
         self.acp
-            .write(json!({"jsonrpc":"2.0","id":request["id"],"result":{"outcome":outcome}}))?;
+            .write(json!({"jsonrpc":"2.0","id":id,"result":{"outcome":outcome}}))?;
         self.permissions.pop_front();
+        self.snapshot["last_permission_answer"] = answered;
+        self.sync_pending();
         if self.permissions.is_empty() {
             self.report("working")?;
         } else {
+            self.save()?;
             self.show_permission();
         }
         Ok(())
+    }
+    /// Handles a pasted identity answer. Anything but the exact front request
+    /// of the active turn is refused visibly and recorded; DSH receives nothing.
+    fn permission_answer(&mut self, answer: Result<acp::Answer, &'static str>) -> io::Result<()> {
+        let front = self.permissions.front().map(|pending| &pending.record);
+        let checked = match (&answer, self.turn) {
+            (Err(reason), _) => Err(*reason),
+            (Ok(_), None) => Err("no_active_turn"),
+            (Ok(answer), Some(_)) => acp::check_answer(front, answer).map(str::to_owned),
+        };
+        match checked {
+            Ok(option_id) => {
+                let shown = safe_text(&option_id);
+                println!("\r\nPermission answered by identity: {shown}\r");
+                let outcome = json!({"outcome":"selected","optionId":option_id});
+                self.answer_front(outcome, "identity")
+            }
+            Err(reason) => {
+                println!("\r\nPermission answer refused: {reason}\r");
+                let claimed = answer.as_ref().ok();
+                self.snapshot["last_permission_answer"] = json!({"status":"refused",
+                    "source":"identity","reason":reason,"claimed":claimed,"at":now()});
+                self.save()?;
+                self.show_permission();
+                Ok(())
+            }
+        }
     }
     fn prompt(&mut self, prompt: String) -> io::Result<()> {
         if prompt.trim().is_empty() || prompt.len() > MAX_TEXT {
@@ -435,10 +518,11 @@ impl Driver {
             "session/prompt",
             json!({"sessionId":self.session,"prompt":[{"type":"text","text":prompt}]}),
         )?;
+        self.turn = Some(id);
         let result = self.response(id, None)?;
         // Cancellation can settle a turn while permission UI is still pending.
         // Choices from that turn must never carry into the next prompt.
-        self.permissions.clear();
+        self.settle_turn();
         // The protocol response follows committed output and native idle. Until
         // this response, terminal text and a successful pipe write prove nothing.
         let (prompt, submitted_at) = self
@@ -475,6 +559,13 @@ impl Driver {
             }
             match event::read()? {
                 Event::Paste(text) => {
+                    // An identity answer is never prompt text.
+                    if let Some(answer) = acp::parse_answer(&text) {
+                        self.permission_answer(answer)?;
+                        print!("\r\ndsh> {}", safe_text(&input).replace('\n', "\r\n"));
+                        io::stdout().flush()?;
+                        continue;
+                    }
                     if input.len() + text.len() > MAX_TEXT {
                         return Err(invalid("paste exceeds 128 KiB"));
                     }
@@ -525,6 +616,7 @@ impl Driver {
 impl Drop for Driver {
     fn drop(&mut self) {
         self.snapshot["lifecycle"] = json!("exited");
+        self.settle_turn();
         let _ = self.save();
         if let Some(pane) = &self.pane {
             let request =
@@ -582,13 +674,6 @@ fn confirm_selection(options: &Value, id: &str, expected: &str) -> io::Result<()
         return Err(invalid("DSH did not acknowledge the requested selection"));
     }
     Ok(())
-}
-
-fn session_record(session: &str) -> PathBuf {
-    crate::config::state_dir().join("dsh").join(format!(
-        "{:x}.launch.json",
-        Sha256::digest(session.as_bytes())
-    ))
 }
 
 fn write_private_json(path: &std::path::Path, value: &Value) -> io::Result<()> {
@@ -668,7 +753,7 @@ pub(super) fn run(invocation: Invocation) -> io::Result<i32> {
     // A restored pane retains its original executable and journal, but never
     // an initial prompt. DSH itself verifies that the session is inactive.
     if let Some(session) = &options.resume {
-        let record_path = session_record(session);
+        let record_path = acp::dsh_launch_record(session);
         if record_path.exists() {
             let raw = fs::read(&record_path)?;
             if raw.len() > 65536 {
@@ -734,7 +819,7 @@ pub(super) fn run(invocation: Invocation) -> io::Result<i32> {
         path.parent()
             .ok_or_else(|| invalid("journal has no parent"))?,
     )?;
-    let record = session_record(&driver.session);
+    let record = acp::dsh_launch_record(&driver.session);
     fs::create_dir_all(
         record
             .parent()
@@ -867,5 +952,287 @@ mod tests {
     #[test]
     fn untrusted_output_cannot_emit_terminal_controls() {
         assert_eq!(safe_text("hi\x1b[31m\x07\nthere"), "hi[31m\nthere");
+    }
+
+    fn permission_request(id: &str, tool_call_id: &str) -> Value {
+        let options = json!([{"optionId":"allow","name":"Allow once","kind":"allow_once"},
+            {"optionId":"always","name":"Always allow","kind":"allow_always"},
+            {"optionId":"deny","name":"Reject","kind":"reject_once"}]);
+        let tool_call = json!({"toolCallId":tool_call_id});
+        json!({"jsonrpc":"2.0","id":id,"method":"session/request_permission",
+            "params":{"sessionId":"fixture","toolCall":tool_call,"options":options}})
+    }
+
+    fn answer(tool_call_id: &str, digest: &str, option_id: &str) -> acp::Answer {
+        acp::Answer {
+            tool_call_id: tool_call_id.into(),
+            digest: digest.into(),
+            option_id: option_id.into(),
+        }
+    }
+
+    fn record_for(session: &str, turn: Option<u64>, request: &Value) -> Value {
+        acp::pending_record(session, turn, request, None, 1.0)
+    }
+
+    #[test]
+    fn tool_call_updates_keep_a_bounded_summary_per_call() {
+        let mut calls = VecDeque::new();
+        let call = json!({"toolCallId":"call_1","title":"t".repeat(2000),"kind":"execute"});
+        acp::remember_tool_call(&mut calls, &call);
+        let update = json!({"toolCallId":"call_1","rawInput":{"command":["git","status"]}});
+        acp::remember_tool_call(&mut calls, &update);
+        let summary = acp::known_tool_call(&calls, &json!("call_1")).unwrap();
+        assert_eq!(summary["title"].as_str().map(str::len), Some(512));
+        assert_eq!(summary["kind"], "execute");
+        assert_eq!(summary["input"], "git status");
+        assert_eq!(summary["input_truncated"], false);
+
+        let huge = json!({"toolCallId":"call_2","rawInput":{"command":"x".repeat(9000)}});
+        acp::remember_tool_call(&mut calls, &huge);
+        let summary = acp::known_tool_call(&calls, &json!("call_2")).unwrap();
+        assert_eq!(summary["input"].as_str().map(str::len), Some(4096));
+        assert_eq!(summary["input_truncated"], true);
+
+        acp::remember_tool_call(&mut calls, &json!({"title":"no identity"}));
+        for index in 0..100 {
+            let call = json!({"toolCallId":format!("call_{index}")});
+            acp::remember_tool_call(&mut calls, &call);
+        }
+        assert_eq!(calls.len(), 64);
+        assert!(acp::known_tool_call(&calls, &json!("call_35")).is_none());
+        assert!(acp::known_tool_call(&calls, &json!("call_36")).is_some());
+    }
+
+    #[test]
+    fn permission_record_binds_the_turn_the_options_and_the_tool_call() {
+        let mut calls = VecDeque::new();
+        let call = json!({"toolCallId":"call_1","title":"Commit the fix","kind":"execute",
+            "rawInput":{"command":"git commit -m fix"},"locations":[{"path":"/repo/.git"}]});
+        acp::remember_tool_call(&mut calls, &call);
+        let request = permission_request("permission-7", "call_1");
+        let known = acp::known_tool_call(&calls, &json!("call_1"));
+        let record = acp::pending_record("fixture", Some(7), &request, known, 1.0);
+        assert_eq!(record["request_id"], "permission-7");
+        assert_eq!(record["tool_call_id"], "call_1");
+        assert_eq!(record["title"], "Commit the fix");
+        assert_eq!(record["kind"], "execute");
+        assert_eq!(record["input"], "git commit -m fix");
+        assert_eq!(record["locations"], json!(["/repo/.git"]));
+        assert_eq!(record["turn_id"], 7);
+        // Only the options a person reaches by digit are offered.
+        let options = &record["options"];
+        assert_eq!(options[0]["key"], "1");
+        assert_eq!(options[0]["option_id"], "allow");
+        assert_eq!(options[0]["name"], "Allow once");
+        assert_eq!(options[1]["key"], "2");
+        assert_eq!(options[1]["option_id"], "deny");
+        assert!(options[2].is_null());
+
+        let base = record_for("fixture", Some(7), &request);
+        let digest = &base["digest"];
+        assert_eq!(digest.as_str().map(str::len), Some(64));
+        let same = record_for("fixture", Some(7), &request);
+        assert_eq!(digest, &same["digest"]);
+        let later_turn = record_for("fixture", Some(8), &request);
+        assert_ne!(digest, &later_turn["digest"]);
+        let other_session = record_for("other", Some(7), &request);
+        assert_ne!(digest, &other_session["digest"]);
+        let other_request = permission_request("permission-7", "call_2");
+        let other_call = record_for("fixture", Some(7), &other_request);
+        assert_ne!(digest, &other_call["digest"]);
+        let mut renamed = request.clone();
+        renamed["params"]["options"][2]["optionId"] = json!("deny-once");
+        let other_option = record_for("fixture", Some(7), &renamed);
+        assert_ne!(digest, &other_option["digest"]);
+    }
+
+    #[test]
+    fn permission_render_shows_the_command_then_one_option_per_line() {
+        let mut request = permission_request("permission-7", "call_1");
+        request["params"]["toolCall"]["title"] = json!("Run \x1b[31mgit");
+        let input = (1..=8)
+            .map(|n| format!("line {n}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        request["params"]["toolCall"]["rawInput"] = json!({"command": input});
+        let lines = acp::render_lines(&record_for("fixture", Some(7), &request));
+        assert_eq!(lines.len(), 11);
+        assert_eq!(lines[0], "─".repeat(40));
+        assert_eq!(lines[1], "Permission requested: Run  [31mgit");
+        assert_eq!(lines[2], "  | line 1");
+        let tail = ["  | line 6", "  | …", "1. Allow once", "2. Reject"];
+        assert_eq!(lines[7..], tail);
+
+        request["params"]["toolCall"]["title"] = json!("t".repeat(600));
+        let lines = acp::render_lines(&record_for("fixture", Some(7), &request));
+        assert!(lines.iter().all(|line| line.len() <= 123));
+    }
+
+    #[test]
+    fn identity_answers_are_parsed_strictly_and_match_only_the_front_request() {
+        assert!(acp::parse_answer("1").is_none());
+        let untagged = acp::parse_answer(r#"{"tool_call_id":"call_1"}"#);
+        assert!(untagged.is_none());
+        let version = acp::parse_answer("{\"herdr_permission_answer\":2}");
+        assert_eq!(version, Some(Err("unsupported_answer")));
+        let partial = acp::parse_answer("{\"herdr_permission_answer\":1,\"digest\":\"d\"}");
+        assert_eq!(partial, Some(Err("malformed_answer")));
+
+        let request = permission_request("permission-7", "call_1");
+        let record = record_for("fixture", Some(7), &request);
+        let text = acp::answer_for_option(&record, 1).unwrap();
+        let parsed = acp::parse_answer(&text).unwrap().unwrap();
+        let digest = record["digest"].as_str().unwrap();
+        assert_eq!(parsed, answer("call_1", digest, "deny"));
+        assert_eq!(acp::check_answer(Some(&record), &parsed), Ok("deny"));
+        for (attempt, reason) in [
+            (answer("call_2", digest, "deny"), "tool_call_mismatch"),
+            (answer("call_1", &"0".repeat(64), "deny"), "digest_mismatch"),
+            (answer("call_1", digest, "always"), "option_mismatch"),
+        ] {
+            assert_eq!(acp::check_answer(Some(&record), &attempt), Err(reason));
+        }
+        let empty = acp::check_answer(None, &parsed);
+        assert_eq!(empty, Err("no_pending_permission"));
+    }
+
+    #[cfg(unix)]
+    fn scratch(name: &str) -> PathBuf {
+        let name = format!("herdr-dsh-{name}-{}", std::process::id());
+        let root = std::env::temp_dir().join(name);
+        fs::create_dir_all(&root).unwrap();
+        root
+    }
+
+    /// A driver whose ACP peer records every frame the driver writes.
+    #[cfg(unix)]
+    fn recorded_driver(root: &std::path::Path) -> Driver {
+        use std::os::unix::fs::PermissionsExt;
+        let peer = root.join("peer");
+        let sent = root.join("sent");
+        let script = format!("#!/bin/sh\nexec cat > '{}'\n", sent.display());
+        fs::write(&peer, script).unwrap();
+        fs::set_permissions(&peer, fs::Permissions::from_mode(0o700)).unwrap();
+        let mut driver = Driver::new(peer.to_str().unwrap()).unwrap();
+        driver.pane = None;
+        driver.session = "fixture".into();
+        driver.journal = Some(root.join("journal.json"));
+        driver
+    }
+
+    #[cfg(unix)]
+    fn journal(root: &std::path::Path) -> Value {
+        serde_json::from_slice(&fs::read(root.join("journal.json")).unwrap()).unwrap()
+    }
+
+    #[cfg(unix)]
+    fn last_answer(root: &std::path::Path) -> Value {
+        journal(root)["last_permission_answer"].clone()
+    }
+
+    /// Frames the driver wrote, readable once the driver has been dropped.
+    #[cfg(unix)]
+    fn sent_frames(root: &std::path::Path) -> Vec<Value> {
+        let text = fs::read_to_string(root.join("sent")).unwrap();
+        text.lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect()
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_person_digit_still_answers_the_front_request_and_the_journal_follows() {
+        let root = scratch("digit");
+        let mut driver = recorded_driver(&root);
+        driver.turn = Some(7);
+        let call = json!({"sessionUpdate":"tool_call","toolCallId":"call_1","title":"Commit",
+            "rawInput":{"command":"git commit -m fix"}});
+        let update = json!({"jsonrpc":"2.0","method":"session/update",
+            "params":{"sessionId":"fixture","update":call}});
+        driver.frame(update).unwrap();
+        for id in ["permission-7", "permission-8"] {
+            driver.frame(permission_request(id, "call_1")).unwrap();
+        }
+        let state = journal(&root);
+        let pending = &state["pending_permission"];
+        assert_eq!(state["lifecycle"], "blocked");
+        assert_eq!(state["pending_permission_count"], 2);
+        assert_eq!(pending["request_id"], "permission-7");
+        assert_eq!(pending["title"], "Commit");
+        assert_eq!(pending["input"], "git commit -m fix");
+        assert_eq!(pending["turn_id"], 7);
+
+        driver.permission_choice('1').unwrap();
+        let state = journal(&root);
+        assert_eq!(state["pending_permission"]["request_id"], "permission-8");
+        assert_eq!(state["pending_permission_count"], 1);
+        assert_eq!(state["last_permission_answer"]["source"], "key");
+        driver.permission_choice('2').unwrap();
+        let state = journal(&root);
+        assert!(state["pending_permission"].is_null());
+        assert_eq!(state["pending_permission_count"], 0);
+        assert_eq!(state["lifecycle"], "working");
+
+        drop(driver);
+        assert!(journal(&root)["pending_permission"].is_null());
+        let sent = sent_frames(&root);
+        assert_eq!(sent.len(), 2);
+        assert_eq!(sent[0]["id"], "permission-7");
+        assert_eq!(sent[0]["result"]["outcome"]["optionId"], "allow");
+        assert_eq!(sent[1]["id"], "permission-8");
+        assert_eq!(sent[1]["result"]["outcome"]["optionId"], "deny");
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_identity_paste_answers_only_the_exact_front_request_of_the_turn() {
+        let root = scratch("identity");
+        let mut driver = recorded_driver(&root);
+        driver.turn = Some(7);
+        let request = permission_request("permission-7", "call_1");
+        driver.frame(request).unwrap();
+        let record = driver.permissions.front().unwrap().record.clone();
+        let digest = record["digest"].as_str().unwrap();
+        for (attempt, reason) in [
+            (answer("call_2", digest, "allow"), "tool_call_mismatch"),
+            (answer("call_1", "stale", "allow"), "digest_mismatch"),
+            (answer("call_1", digest, "always"), "option_mismatch"),
+        ] {
+            driver.permission_answer(Ok(attempt)).unwrap();
+            assert_eq!(last_answer(&root)["status"], "refused");
+            assert_eq!(last_answer(&root)["reason"], reason);
+            assert_eq!(journal(&root)["pending_permission_count"], 1);
+        }
+        driver.permission_answer(Err("malformed_answer")).unwrap();
+        assert_eq!(last_answer(&root)["reason"], "malformed_answer");
+
+        let text = acp::answer_for_option(&record, 0).unwrap();
+        let exact = acp::parse_answer(&text).unwrap();
+        driver.permission_answer(exact.clone()).unwrap();
+        assert_eq!(last_answer(&root)["status"], "sent");
+        assert_eq!(last_answer(&root)["source"], "identity");
+        assert!(journal(&root)["pending_permission"].is_null());
+        driver.permission_answer(exact.clone()).unwrap();
+        assert_eq!(last_answer(&root)["reason"], "no_pending_permission");
+
+        // A settled turn clears its requests; a late answer is refused.
+        let request = permission_request("permission-8", "call_1");
+        driver.frame(request).unwrap();
+        assert_eq!(journal(&root)["pending_permission_count"], 1);
+        driver.settle_turn();
+        driver.save().unwrap();
+        assert!(journal(&root)["pending_permission"].is_null());
+        assert_eq!(journal(&root)["pending_permission_count"], 0);
+        driver.permission_answer(exact).unwrap();
+        assert_eq!(last_answer(&root)["reason"], "no_active_turn");
+
+        drop(driver);
+        let sent = sent_frames(&root);
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0]["id"], "permission-7");
+        assert_eq!(sent[0]["result"]["outcome"]["optionId"], "allow");
+        let _ = fs::remove_dir_all(root);
     }
 }
