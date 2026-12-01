@@ -86,6 +86,10 @@ jobs:
         run: cargo clippy --all-targets --locked -- -D warnings
       - name: Tests
         run: cargo nextest run --locked --status-level fail --final-status-level fail --failure-output final --success-output never --no-fail-fast
+      - name: DSH driver terminal tests
+        run: |
+          cargo build --locked
+          HERDR_TEST_BIN=target/debug/herdr python3 -m unittest -v scripts.test_dsh_driver
 
   release-linux:
     name: release build (x86_64 linux gnu)
