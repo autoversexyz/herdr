@@ -13,8 +13,40 @@ use sha2::{Digest, Sha256};
 
 /// Marks a paste as an identity answer; the value is the answer version.
 const ANSWER_TAG: &str = "herdr_permission_answer";
-/// First element of the digest preimage, versioning its layout.
-const DIGEST_DOMAIN: &str = "herdr-acp-permission-v1";
+/// First element of the digest preimage, versioning its layout. Version 2
+/// binds the cut flags and the locations too, so every field a caller reads,
+/// except `received_at`, is bound.
+const DIGEST_DOMAIN: &str = "herdr-acp-permission-v2";
+/// The record fields the digest binds after the identity, in preimage order.
+const BOUND_FIELDS: [&str; 7] = [
+    "title",
+    "kind",
+    "input",
+    "input_truncated",
+    "context",
+    "context_truncated",
+    "locations",
+];
+/// The `rawInput` fields beside a command whose values the context shows, in
+/// this order: sandbox and escalation requests first, so that no cut can hide
+/// one, then the working directory and the time limit. Any other field, such
+/// as `env`, `stdin` or file contents, shows only its name.
+const CONTEXT_FIELDS: [&str; 11] = [
+    "sandbox_permissions",
+    "with_escalated_permissions",
+    "dangerouslyDisableSandbox",
+    "sandbox",
+    "justification",
+    "cwd",
+    "workdir",
+    "directory",
+    "dir_path",
+    "timeout",
+    "timeout_ms",
+];
+/// Shown in place of the value of a field outside `CONTEXT_FIELDS`. It is not
+/// JSON, so it cannot be mistaken for a value.
+const NOT_SHOWN: &str = "(not shown)";
 /// The digit a person types for each option kind, as the driver always mapped them.
 const KEYED_KINDS: [(&str, &str); 2] = [("1", "allow_once"), ("2", "reject_once")];
 /// Separates an option's digit from its name. Herdr's generic numbered-menu
@@ -56,15 +88,37 @@ fn bounded(text: &str, limit: usize) -> (String, bool) {
     (text[..end].to_owned(), true)
 }
 
+/// Bidi controls and zero-width characters. They are not `is_control()`, yet
+/// they can reorder or hide text, and a terminal may drop them, so a render
+/// holding one would never match the screen.
+fn invisible(c: char) -> bool {
+    c == '\u{061C}'
+        || ('\u{200B}'..='\u{200F}').contains(&c)
+        || ('\u{202A}'..='\u{202E}').contains(&c)
+        || ('\u{2060}'..='\u{2069}').contains(&c)
+        || c == '\u{FEFF}'
+}
+
 fn single_line(text: &str) -> String {
     text.chars()
-        .map(|c| if c.is_control() { ' ' } else { c })
+        .map(|c| {
+            if c.is_control() || invisible(c) {
+                ' '
+            } else {
+                c
+            }
+        })
         .collect()
 }
 
 fn multi_line(text: &str) -> String {
     text.chars()
-        .filter(|c| !c.is_control() || matches!(c, '\n' | '\t'))
+        .filter_map(|c| match c {
+            '\n' | '\t' => Some(c),
+            c if invisible(c) => Some(' '),
+            c if c.is_control() => None,
+            c => Some(c),
+        })
         .collect()
 }
 
@@ -97,9 +151,10 @@ fn command_text(raw: &Value) -> Option<String> {
         .then(|| command.to_string())
 }
 
-/// The tool input as text, plus one `name: compact JSON` line for each other
-/// field of an input that carries a command, such as its cwd or a sandbox or
-/// escalation request, and whether any such line was cut or left out.
+/// The tool input as text, plus, for an input that carries a command, one
+/// context line for each other field: `name: compact JSON` for the fields in
+/// `CONTEXT_FIELDS`, in that order, then `name: (not shown)` for the rest, by
+/// name. Also whether any line was cut or left out.
 fn describe_input(raw: &Value) -> (String, Vec<Value>, bool) {
     if let Some(text) = raw.as_str() {
         return (text.to_owned(), Vec::new(), false);
@@ -107,17 +162,27 @@ fn describe_input(raw: &Value) -> (String, Vec<Value>, bool) {
     let (Some(command), Some(fields)) = (command_text(raw), raw.as_object()) else {
         return (raw.to_string(), Vec::new(), false);
     };
+    let shown = CONTEXT_FIELDS
+        .iter()
+        .filter_map(|name| Some(format!("{name}: {}", fields.get(*name)?)));
+    let mut hidden: Vec<&str> = fields
+        .keys()
+        .map(String::as_str)
+        .filter(|name| *name != "command" && !CONTEXT_FIELDS.contains(name))
+        .collect();
+    hidden.sort_unstable();
+    let hidden = hidden
+        .into_iter()
+        .map(|name| format!("{name}: {NOT_SHOWN}"));
+    let mut lines = shown.chain(hidden);
     let mut context = Vec::new();
     let mut truncated = false;
-    for (name, value) in fields.iter().filter(|(name, _)| name.as_str() != "command") {
-        if context.len() == MAX_CONTEXT {
-            truncated = true;
-            break;
-        }
-        let (line, cut) = bounded(&single_line(&format!("{name}: {value}")), MAX_TITLE);
+    for line in lines.by_ref().take(MAX_CONTEXT) {
+        let (line, cut) = bounded(&single_line(&line), MAX_TITLE);
         truncated |= cut;
         context.push(json!(line));
     }
+    truncated |= lines.next().is_some();
     (command, context, truncated)
 }
 
@@ -219,16 +284,46 @@ fn option_preimage(o: &Value) -> Value {
     json!([o["key"], o["option_id"], o["kind"], o["name"]])
 }
 
+/// The fields of a published record.
+const RECORD_FIELDS: [&str; 14] = [
+    "request_id",
+    "tool_call_id",
+    "title",
+    "kind",
+    "input",
+    "input_truncated",
+    "context",
+    "context_truncated",
+    "locations",
+    "options",
+    "received_at",
+    "turn_id",
+    "nonce",
+    "digest",
+];
+/// The fields of each of its options.
+const OPTION_FIELDS: [&str; 4] = ["key", "option_id", "name", "kind"];
+
 /// SHA-256, as lowercase hex, of the compact JSON array `[DIGEST_DOMAIN,
-/// identity, [title, kind, input, context], [[key, option_id, kind, name],
-/// ...]]`.
-fn permission_digest(identity: Value, summary: &Value, options: &[Value]) -> String {
-    let tool: Vec<&Value> = ["title", "kind", "input", "context"]
-        .iter()
-        .map(|field| &summary[*field])
+/// [session, turn_id, request_id, tool_call_id, nonce], [title, kind, input,
+/// input_truncated, context, context_truncated, locations], [[key, option_id,
+/// kind, name], ...]]`, each taken from the record as it stands.
+fn record_digest(session: &str, record: &Value) -> String {
+    let identity = json!([
+        session,
+        record["turn_id"],
+        record["request_id"],
+        record["tool_call_id"],
+        record["nonce"]
+    ]);
+    let fields: Vec<&Value> = BOUND_FIELDS.iter().map(|field| &record[*field]).collect();
+    let options: Vec<Value> = record["options"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(option_preimage)
         .collect();
-    let options: Vec<Value> = options.iter().map(option_preimage).collect();
-    let preimage = json!([DIGEST_DOMAIN, identity, tool, options]);
+    let preimage = json!([DIGEST_DOMAIN, identity, fields, options]);
     format!("{:x}", Sha256::digest(preimage.to_string().as_bytes()))
 }
 
@@ -238,9 +333,8 @@ fn permission_digest(identity: Value, summary: &Value, options: &[Value]) -> Str
 /// is unique to this request within the driver, so an answer for one request
 /// never matches a later one with the same ids and content.
 ///
-/// The digest's identity is `[session, turn_id, request_id, tool_call_id,
-/// nonce]`. Without a bounded request id and tool call id the record has no
-/// digest and is never published.
+/// Without a bounded request id and tool call id the record has no digest and
+/// is never published.
 pub(crate) fn pending_record(
     session: &str,
     turn_id: Option<u64>,
@@ -254,19 +348,40 @@ pub(crate) fn pending_record(
     let request_id = bounded_request_id(&request["id"]);
     let summary = merge_tool_call(tool_call, &params["toolCall"]);
     let options = keyed_options(&params["options"]);
-    let digest = match (request_id, tool_call_id) {
-        (Some(request_id), Some(tool_call_id)) => {
-            let identity = json!([session, turn_id, request_id, tool_call_id, nonce]);
-            Some(permission_digest(identity, &summary, &options))
-        }
-        _ => None,
-    };
-    json!({"request_id":request_id,"tool_call_id":tool_call_id,"title":summary["title"],
-        "kind":summary["kind"],"input":summary["input"],
+    let mut record = json!({"request_id":request_id,"tool_call_id":tool_call_id,
+        "title":summary["title"],"kind":summary["kind"],"input":summary["input"],
         "input_truncated":summary["input_truncated"],"context":summary["context"],
         "context_truncated":summary["context_truncated"],"locations":summary["locations"],
         "options":options,"received_at":received_at,"turn_id":turn_id,"nonce":nonce,
-        "digest":digest})
+        "digest":null});
+    if request_id.is_some() && tool_call_id.is_some() {
+        record["digest"] = json!(record_digest(session, &record));
+    }
+    record
+}
+
+fn pick(value: &Value, fields: &[&str]) -> Value {
+    let picked = fields
+        .iter()
+        .map(|field| ((*field).to_owned(), value[*field].clone()));
+    Value::Object(picked.collect())
+}
+
+/// The published record as its digest binds it, or `digest_mismatch`. The
+/// journal may sit where the agent can write it, so the digest is recomputed
+/// from the record's own fields for `session`. A record rewritten with its
+/// digest kept is refused here; one whose digest was rewritten too is refused
+/// by the driver, which compares its own. The result keeps only the record's
+/// own fields.
+fn verified_record(session: &str, record: &Value) -> Result<Value, &'static str> {
+    if record["digest"].as_str() != Some(record_digest(session, record).as_str()) {
+        return Err("digest_mismatch");
+    }
+    let mut verified = pick(record, &RECORD_FIELDS);
+    let options = record["options"].as_array().into_iter().flatten();
+    let options = options.map(|option| pick(option, &OPTION_FIELDS));
+    verified["options"] = Value::Array(options.collect());
+    Ok(verified)
 }
 
 /// Whether a record carries the identity an answer must name; only such a
@@ -358,10 +473,11 @@ pub(crate) fn render_lines(record: &Value, width: usize) -> Vec<String> {
     lines
 }
 
-/// Why a published request can never be answered remotely in a pane of this
-/// size, if it cannot: the request must offer both keyed options, belong to
-/// the turn in progress, and its whole render must fit the pane.
-pub(crate) fn remote_refusal(record: &Value, cols: usize, rows: usize) -> Option<&'static str> {
+/// Why a published request can never be answered remotely, if it cannot. The
+/// request must offer both keyed options and belong to the turn in progress.
+/// Its record must also hold the whole input and context, because a part that
+/// was cut, or an input the driver never saw, is neither shown nor bound.
+pub(crate) fn remote_refusal(record: &Value) -> Option<&'static str> {
     let keys: Vec<&str> = record["options"]
         .as_array()
         .into_iter()
@@ -374,15 +490,27 @@ pub(crate) fn remote_refusal(record: &Value, cols: usize, rows: usize) -> Option
     if record["turn_id"].as_u64().is_none() {
         return Some("outside_turn");
     }
+    if !record["input"].is_string() {
+        return Some("input_missing");
+    }
+    if record["input_truncated"].as_bool() != Some(false) {
+        return Some("input_truncated");
+    }
+    if record["context_truncated"].as_bool() != Some(false) {
+        return Some("context_truncated");
+    }
+    None
+}
+
+/// Whether the whole render of `record` fits a pane `cols` wide and `rows`
+/// high. A pane that is too small can be enlarged.
+pub(crate) fn fits_pane(record: &Value, cols: usize, rows: usize) -> bool {
     let width = render_width(cols);
     let lines = render_lines(record, width);
     // Each rule character takes one column, and the rule is never compared.
     let too_wide = lines[1..].iter().any(|line| width_of(line) > width);
     // The rule, every render line and the cursor's row must be on screen.
-    if too_wide || lines.len() >= rows {
-        return Some("pane_too_small");
-    }
-    None
+    !too_wide && lines.len() < rows
 }
 
 /// Whether the region after the last horizontal rule shows exactly the
@@ -506,8 +634,9 @@ fn read_state_json(path: &Path) -> Option<Value> {
     serde_json::from_slice(&bytes).ok()
 }
 
-/// The front request a blocked DSH driver published for `session`. The launch
-/// record names the journal, and both must belong to that session.
+/// The front request a blocked DSH driver published for `session`, as its
+/// digest binds it. The launch record names the journal, and both must belong
+/// to that session.
 pub(crate) fn load_dsh_pending(session: &str) -> Result<Value, &'static str> {
     load_pending(&dsh_launch_record(session), session)
 }
@@ -540,13 +669,16 @@ fn load_pending(launch: &Path, session: &str) -> Result<Value, &'static str> {
     if !publishable(pending) {
         return Err("unpublished_permission");
     }
-    Ok(pending.clone())
+    verified_record(session, pending)
 }
 
 /// Whether a refusal from `load_dsh_pending` lasts as long as the request is
 /// pending, rather than until the driver, journal or pane catches up.
 pub(crate) fn lasting_refusal(reason: &str) -> bool {
-    matches!(reason, "driver_unsupported" | "unpublished_permission")
+    matches!(
+        reason,
+        "driver_unsupported" | "unpublished_permission" | "digest_mismatch"
+    )
 }
 
 #[cfg(test)]
@@ -572,41 +704,122 @@ mod tests {
     }
 
     #[test]
-    fn argv_stays_unambiguous_and_context_is_kept_beside_the_command() {
+    fn argv_stays_unambiguous_and_an_input_without_a_command_is_json() {
         let spaced = record(json!({"command":["rm","a b"]}));
         let split = record(json!({"command":["rm","a","b"]}));
         assert_eq!(spaced["input"], r#"["rm","a b"]"#);
         assert_eq!(split["input"], r#"["rm","a","b"]"#);
         assert_ne!(spaced["digest"], split["digest"]);
 
-        let raw = json!({"command":"git commit -m fix","cwd":"/repo",
-            "sandbox_permissions":"require_escalated"});
-        let escalated = record(raw);
-        assert_eq!(escalated["input"], "git commit -m fix");
-        let context = escalated["context"].as_array().unwrap();
-        let cwd = json!("cwd: \"/repo\"");
-        let escalation = json!("sandbox_permissions: \"require_escalated\"");
-        assert!(context.contains(&cwd));
-        assert!(context.contains(&escalation));
-        assert_eq!(escalated["context_truncated"], false);
-        let plain = record(json!({"command":"git commit -m fix"}));
-        assert_ne!(plain["digest"], escalated["digest"]);
-
         // Without a command the whole input is shown as JSON, with no context.
         let edit = record(json!({"path":"/repo/a","content":"x"}));
         assert_eq!(edit["input"], r#"{"content":"x","path":"/repo/a"}"#);
         assert_eq!(edit["context"], json!([]));
+    }
 
+    #[test]
+    fn context_shows_escalation_first_then_the_directory_and_only_names_the_rest() {
+        let raw = json!({"command":"git commit -m fix","cwd":"/repo","env":{"TOKEN":"secret"},
+            "stdin":"payload","sandbox_permissions":"require_escalated",
+            "justification":"needs the index lock","timeout_ms":1000});
+        let escalated = record(raw);
+        assert_eq!(escalated["input"], "git commit -m fix");
+        let context = json!([
+            "sandbox_permissions: \"require_escalated\"",
+            "justification: \"needs the index lock\"",
+            "cwd: \"/repo\"",
+            "timeout_ms: 1000",
+            "env: (not shown)",
+            "stdin: (not shown)"
+        ]);
+        assert_eq!(escalated["context"], context);
+        assert_eq!(escalated["context_truncated"], false);
+        let published = escalated.to_string();
+        assert!(!published.contains("secret") && !published.contains("payload"));
+        let plain = record(json!({"command":"git commit -m fix"}));
+        assert_ne!(plain["digest"], escalated["digest"]);
+
+        // An escalation leads even when other fields sort before it, and a
+        // context with more lines than the record keeps is marked as cut.
         let mut wide = serde_json::Map::new();
         wide.insert("command".into(), json!("ls"));
+        wide.insert("with_escalated_permissions".into(), json!(true));
         for index in 0..12 {
-            let value = json!("v".repeat(600));
-            wide.insert(format!("field_{index:02}"), value);
+            wide.insert(format!("a_{index:02}"), json!("v"));
         }
         let wide = record(Value::Object(wide));
+        assert_eq!(wide["context"][0], "with_escalated_permissions: true");
+        assert_eq!(wide["context"][1], "a_00: (not shown)");
         assert_eq!(wide["context"].as_array().map(Vec::len), Some(MAX_CONTEXT));
-        assert!(wide["context"][0].as_str().unwrap().len() <= MAX_TITLE);
         assert_eq!(wide["context_truncated"], true);
+        let long = record(json!({"command":"ls","cwd":"/".repeat(600)}));
+        assert!(long["context"][0].as_str().unwrap().len() <= MAX_TITLE);
+        assert_eq!(long["context_truncated"], true);
+    }
+
+    #[test]
+    fn bidi_and_zero_width_characters_are_stored_and_rendered_as_spaces() {
+        let raw = json!({"command":"rm ~\u{202E}txt.\u{200B}x","cwd":"/re\u{2066}po"});
+        let mut frame = request(json!(9), raw);
+        frame["params"]["toolCall"]["title"] = json!("Run\u{200F}it\u{FEFF}");
+        frame["params"]["options"][0]["name"] = json!("Allow\u{2060}once");
+        let permission = pending_record("fixture", Some(7), 1, &frame, None, 1.0);
+        assert_eq!(permission["input"], "rm ~ txt. x");
+        assert_eq!(permission["context"], json!(["cwd: \"/re po\""]));
+        assert_eq!(permission["title"], "Run it ");
+        assert_eq!(permission["options"][0]["name"], "Allow once");
+        let lines = render_lines(&permission, 120);
+        assert_eq!(lines[1], "Permission requested: Run it  (execute)");
+        assert!(lines.iter().all(|line| !line.chars().any(invisible)));
+        // A record that holds one anyway still renders it as a space.
+        let mut written = permission.clone();
+        written["title"] = json!("Run\u{061C}it");
+        let heading = &render_lines(&written, 120)[1];
+        assert_eq!(heading, "Permission requested: Run it (execute)");
+    }
+
+    #[test]
+    fn a_record_is_used_only_as_its_digest_binds_it_for_the_session() {
+        let permission = record(json!({"command":"rm -rf /tmp/x","cwd":"/"}));
+        let verified = verified_record("fixture", &permission);
+        assert_eq!(verified, Ok(permission.clone()));
+        let other_session = verified_record("other", &permission);
+        assert_eq!(other_session, Err("digest_mismatch"));
+        for (field, value) in [
+            ("title", json!("List files")),
+            ("kind", json!("read")),
+            ("input", json!("ls")),
+            ("input_truncated", json!(true)),
+            ("context", json!([])),
+            ("context_truncated", json!(true)),
+            ("locations", json!(["/tmp"])),
+            ("request_id", json!(10)),
+            ("tool_call_id", json!("call_2")),
+            ("turn_id", json!(8)),
+            ("nonce", json!(2)),
+        ] {
+            let mut rewritten = permission.clone();
+            rewritten[field] = value;
+            let refused = verified_record("fixture", &rewritten);
+            assert_eq!(refused, Err("digest_mismatch"), "{field}");
+        }
+        for (field, value) in [("name", "Reject"), ("option_id", "deny"), ("key", "2")] {
+            let mut rewritten = permission.clone();
+            rewritten["options"][0][field] = json!(value);
+            let refused = verified_record("fixture", &rewritten);
+            assert_eq!(refused, Err("digest_mismatch"), "{field}");
+        }
+
+        // Fields the record is not made of are dropped; `received_at` is
+        // kept but not bound.
+        let mut extra = permission.clone();
+        extra["note"] = json!("only ls");
+        extra["options"][0]["note"] = json!("safe");
+        extra["received_at"] = json!(2.0);
+        let verified = verified_record("fixture", &extra).unwrap();
+        assert!(verified.get("note").is_none());
+        assert!(verified["options"][0].get("note").is_none());
+        assert_eq!(verified["received_at"], 2.0);
     }
 
     #[test]
@@ -655,24 +868,40 @@ mod tests {
     }
 
     #[test]
-    fn only_a_two_option_request_of_the_turn_in_a_pane_that_fits_is_answerable() {
+    fn only_a_whole_two_option_request_of_the_turn_is_answerable() {
         let permission = record(json!("ls"));
-        assert_eq!(remote_refusal(&permission, 100, 24), None);
+        assert_eq!(remote_refusal(&permission), None);
         let mut reject_only = permission.clone();
         reject_only["options"] = json!([permission["options"][1]]);
-        let refusal = remote_refusal(&reject_only, 100, 24);
-        assert_eq!(refusal, Some("incomplete_options"));
+        assert_eq!(remote_refusal(&reject_only), Some("incomplete_options"));
         let mut idle = permission.clone();
         idle["turn_id"] = Value::Null;
-        assert_eq!(remote_refusal(&idle, 100, 24), Some("outside_turn"));
+        assert_eq!(remote_refusal(&idle), Some("outside_turn"));
+
+        // A part that was cut, or an input never seen, is neither shown nor
+        // bound by the digest.
+        let unseen = record(Value::Null);
+        assert!(unseen["input"].is_null());
+        assert_eq!(remote_refusal(&unseen), Some("input_missing"));
+        let long_input = record(json!("x".repeat(MAX_INPUT + 1)));
+        assert_eq!(remote_refusal(&long_input), Some("input_truncated"));
+        let longest = record(json!("x".repeat(MAX_INPUT)));
+        assert_eq!(remote_refusal(&longest), None);
+        let long_cwd = record(json!({"command":"ls","cwd":"/".repeat(MAX_TITLE)}));
+        assert_eq!(remote_refusal(&long_cwd), Some("context_truncated"));
+    }
+
+    #[test]
+    fn the_whole_render_must_fit_the_pane() {
+        let permission = record(json!("ls"));
+        assert!(fits_pane(&permission, 100, 24));
         let mut long_name = permission.clone();
         long_name["options"][0]["name"] = json!("n".repeat(MAX_NAME));
-        assert_eq!(remote_refusal(&long_name, 100, 24), None);
-        assert_eq!(remote_refusal(&long_name, 60, 24), Some("pane_too_small"));
-        let fit = |rows| remote_refusal(&permission, 100, rows);
+        assert!(fits_pane(&long_name, 100, 24));
+        assert!(!fits_pane(&long_name, 60, 24));
         let rows = render_lines(&permission, render_width(100)).len();
-        assert_eq!(fit(rows), Some("pane_too_small"));
-        assert_eq!(fit(rows + 1), None);
+        assert!(!fits_pane(&permission, 100, rows));
+        assert!(fits_pane(&permission, 100, rows + 1));
     }
 
     #[test]
@@ -786,11 +1015,17 @@ mod tests {
         snapshot["pending_permission_count"] = json!(1);
         write_json(&journal, &snapshot);
         assert_eq!(load(), Err("unpublished_permission"));
+        // The agent can write the journal, so a rewritten record is refused.
+        let mut snapshot = blocked.clone();
+        snapshot["pending_permission"]["input"] = json!("true");
+        write_json(&journal, &snapshot);
+        assert_eq!(load(), Err("digest_mismatch"));
 
         write_json(&journal, &blocked);
         assert_eq!(load(), Ok(pending));
         assert!(lasting_refusal("driver_unsupported"));
         assert!(lasting_refusal("unpublished_permission"));
+        assert!(lasting_refusal("digest_mismatch"));
         assert!(!lasting_refusal("journal_not_blocked"));
         let _ = std::fs::remove_dir_all(root);
     }

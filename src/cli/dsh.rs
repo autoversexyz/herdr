@@ -1371,7 +1371,7 @@ mod tests {
         assert_eq!(record["options"].as_array().map(Vec::len), Some(1));
         let lines = acp::render_lines(&record, 120);
         assert_eq!(lines.last().map(String::as_str), Some("2 - Reject"));
-        let refusal = acp::remote_refusal(&record, 100, 24);
+        let refusal = acp::remote_refusal(&record);
         assert_eq!(refusal, Some("incomplete_options"));
 
         // As before, 1 does nothing without an allow_once option.

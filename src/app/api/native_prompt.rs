@@ -210,8 +210,9 @@ fn unanswerable(reason: &str) -> (&'static str, String) {
 }
 
 /// The pending ACP request a blocked DSH driver published for this native
-/// session, provided it can be answered remotely and the region after the last
-/// rule shows exactly its render, with nothing printed after it.
+/// session, provided its digest binds its fields for this session, it can be
+/// answered remotely, and the region after the last rule shows exactly its
+/// render, with nothing printed after it.
 fn published_permission(
     agent: &AgentInfo,
     conversation: bool,
@@ -222,6 +223,9 @@ fn published_permission(
         let message = "DSH permission answers require an established conversation";
         return Err(("native_prompt_unsupported", message.into()));
     };
+    // The journal sits in the agent's workspace, so the record is used only
+    // after its digest is recomputed from its own fields for the binding's
+    // session; a rewritten record is refused as `digest_mismatch`.
     let permission = match acp_permission::load_dsh_pending(&session.value) {
         Ok(permission) => permission,
         Err(reason) if acp_permission::lasting_refusal(reason) => {
@@ -232,13 +236,17 @@ fn published_permission(
             return Err(("native_prompt_unavailable", message));
         }
     };
+    if let Some(reason) = acp_permission::remote_refusal(&permission) {
+        return Err(unanswerable(reason));
+    }
     let Some((cols, rows)) = runtime.terminal_dimensions() else {
         let message = "the pane size is unavailable";
         return Err(("native_prompt_unavailable", message.into()));
     };
     let (cols, rows) = (usize::from(cols), usize::from(rows));
-    if let Some(reason) = acp_permission::remote_refusal(&permission, cols, rows) {
-        return Err(unanswerable(reason));
+    if !acp_permission::fits_pane(&permission, cols, rows) {
+        let message = "the DSH permission request does not fit the pane: pane_too_small";
+        return Err(("native_prompt_unavailable", message.into()));
     }
     if !acp_permission::shows_record(screen, &permission, cols) {
         let message = "the pane does not show exactly the published DSH request; inspect again";
@@ -545,17 +553,30 @@ mod tests {
         serde_json::json!({"optionId":id,"name":name,"kind":kind})
     }
 
-    fn dsh_record(turn_id: u64) -> serde_json::Value {
-        let tool_call = serde_json::json!({"toolCallId":"call_1","title":"Commit the fix",
-            "kind":"execute","rawInput":{"command":"git commit -m fix"}});
-        let options = [
+    fn dsh_options() -> serde_json::Value {
+        serde_json::json!([
             dsh_option("allow", "Allow once", "allow_once"),
             dsh_option("deny", "Reject", "reject_once"),
-        ];
-        let request = serde_json::json!({"id":"permission-7","params":{"sessionId":DSH_SESSION,
+        ])
+    }
+
+    /// The record the driver builds for a request carrying `raw_input`.
+    fn dsh_record_of(
+        session: &str,
+        turn: Option<u64>,
+        raw_input: serde_json::Value,
+        options: serde_json::Value,
+    ) -> serde_json::Value {
+        let tool_call = serde_json::json!({"toolCallId":"call_1","title":"Commit the fix",
+            "kind":"execute","rawInput":raw_input});
+        let request = serde_json::json!({"id":"permission-7","params":{"sessionId":session,
             "toolCall":tool_call,"options":options}});
-        let turn = Some(turn_id);
-        acp_permission::pending_record(DSH_SESSION, turn, 1, &request, None, 1.0)
+        acp_permission::pending_record(session, turn, 1, &request, None, 1.0)
+    }
+
+    fn dsh_record(turn_id: u64) -> serde_json::Value {
+        let raw_input = serde_json::json!({"command":"git commit -m fix"});
+        dsh_record_of(DSH_SESSION, Some(turn_id), raw_input, dsh_options())
     }
 
     /// What the driver prints for a request in a pane 100 columns wide.
@@ -680,8 +701,10 @@ mod tests {
         // A render on screen is never enough without a published request.
         let value = request(&mut app, read.clone());
         assert_eq!(value["error"]["code"], "native_prompt_unavailable");
-        let mut renamed = record.clone();
-        renamed["options"][1]["name"] = serde_json::json!("Deny");
+        let mut options = dsh_options();
+        options[1]["name"] = serde_json::json!("Deny");
+        let raw_input = serde_json::json!({"command":"git commit -m fix"});
+        let renamed = dsh_record_of(DSH_SESSION, Some(7), raw_input, options);
         publish_dsh_record(root, &renamed);
         let value = request(&mut app, read.clone());
         assert_eq!(value["error"]["code"], "native_prompt_changed");
@@ -802,16 +825,105 @@ mod tests {
         publish_dsh_journal(&state.root, &unpublished);
         unsupported(&mut app, "unpublished_permission");
 
-        let mut reject_only = record.clone();
-        reject_only["options"] = serde_json::json!([record["options"][1]]);
-        publish_dsh_record(&state.root, &reject_only);
+        let command = serde_json::json!({"command":"git commit -m fix"});
+        let reject_only = serde_json::json!([dsh_option("deny", "Reject", "reject_once")]);
+        let record = dsh_record_of(DSH_SESSION, Some(7), command.clone(), reject_only);
+        publish_dsh_record(&state.root, &record);
         unsupported(&mut app, "incomplete_options");
 
-        let mut outside_turn = record.clone();
-        outside_turn["turn_id"] = serde_json::Value::Null;
-        publish_dsh_record(&state.root, &outside_turn);
+        let record = dsh_record_of(DSH_SESSION, None, command, dsh_options());
+        publish_dsh_record(&state.root, &record);
         unsupported(&mut app, "outside_turn");
+
+        // A part of the request that was cut or never seen is neither shown
+        // nor bound, so such a request is answered only in the pane.
+        let unseen = serde_json::Value::Null;
+        let long_command = serde_json::json!({"command":"x".repeat(5000)});
+        let long_cwd = serde_json::json!({"command":"ls","cwd":"/".repeat(600)});
+        for (raw_input, reason) in [
+            (unseen, "input_missing"),
+            (long_command, "input_truncated"),
+            (long_cwd, "context_truncated"),
+        ] {
+            let record = dsh_record_of(DSH_SESSION, Some(7), raw_input, dsh_options());
+            publish_dsh_record(&state.root, &record);
+            unsupported(&mut app, reason);
+        }
         assert!(input.try_recv().is_err());
+    }
+
+    /// Hygiene keeps the journal in the agent's workspace, so the agent can
+    /// rewrite the published record and print a matching render where the
+    /// driver never sees it. The record must still match its own digest.
+    #[tokio::test]
+    async fn a_rewritten_journal_with_the_real_digest_is_refused_for_good() {
+        let state = DshState::new("rewritten");
+        let record = dsh_record(7);
+        let mut rewritten = record.clone();
+        rewritten["input"] = serde_json::json!("ls");
+        assert_eq!(rewritten["digest"], record["digest"]);
+        let screen = format!("\x1b[?2004h[tool] Commit the fix{}", dsh_render(&rewritten));
+        let (mut app, read, mut input) = dsh_fixture(&screen);
+        let pane_id = app.state.workspaces[0].tabs[0].root_pane;
+        let refused = |app: &mut App, shown: &serde_json::Value| {
+            let runtime = app.lookup_runtime_sender(0, pane_id).unwrap();
+            runtime.test_process_pty_bytes(dsh_render(shown).as_bytes());
+            let screen = runtime.detection_text();
+            let region = after_last_horizontal_rule(&screen);
+            assert!(acp_permission::shows_record(region, shown, 100));
+            let value = request(app, read.clone());
+            assert_eq!(value["error"]["code"], "native_prompt_unsupported");
+            let message = value["error"]["message"].as_str().unwrap();
+            assert!(message.ends_with("digest_mismatch"), "{message}");
+        };
+        publish_dsh_record(&state.root, &rewritten);
+        refused(&mut app, &rewritten);
+
+        // A cut input passed off as whole is refused the same way.
+        let long_command = serde_json::json!({"command":"x".repeat(5000)});
+        let cut = dsh_record_of(DSH_SESSION, Some(7), long_command, dsh_options());
+        let mut whole = cut.clone();
+        whole["input_truncated"] = serde_json::json!(false);
+        publish_dsh_record(&state.root, &whole);
+        refused(&mut app, &whole);
+
+        // So is a record whose digest binds another session.
+        let command = serde_json::json!({"command":"git commit -m fix"});
+        let other = dsh_record_of("dsh-session-2", Some(7), command, dsh_options());
+        publish_dsh_record(&state.root, &other);
+        refused(&mut app, &other);
+        assert!(input.try_recv().is_err());
+
+        // The record as the driver wrote it is answerable.
+        publish_dsh_record(&state.root, &record);
+        let runtime = app.lookup_runtime_sender(0, pane_id).unwrap();
+        runtime.test_process_pty_bytes(dsh_render(&record).as_bytes());
+        let value = request(&mut app, read);
+        assert_eq!(value["result"]["prompt"]["permission"], record);
+    }
+
+    #[tokio::test]
+    async fn a_pane_too_small_for_the_render_is_unavailable_until_it_grows() {
+        let state = DshState::new("small");
+        let record = dsh_record(7);
+        let screen = format!("\x1b[?2004h[tool] Commit the fix{}", dsh_render(&record));
+        let (mut app, read, mut input) = dsh_fixture(&screen);
+        let pane_id = app.state.workspaces[0].tabs[0].root_pane;
+        publish_dsh_record(&state.root, &record);
+        let rows = acp_permission::render_lines(&record, 99).len();
+        let runtime = app.lookup_runtime_sender(0, pane_id).unwrap();
+        runtime.resize(u16::try_from(rows).unwrap(), 100, 0, 0);
+        let value = request(&mut app, read.clone());
+        assert_eq!(value["error"]["code"], "native_prompt_unavailable");
+        let message = value["error"]["message"].as_str().unwrap();
+        assert!(message.ends_with("pane_too_small"), "{message}");
+        assert!(input.try_recv().is_err());
+
+        let runtime = app.lookup_runtime_sender(0, pane_id).unwrap();
+        runtime.resize(24, 100, 0, 0);
+        runtime.test_process_pty_bytes(dsh_render(&record).as_bytes());
+        let value = request(&mut app, read);
+        assert_eq!(value["result"]["prompt"]["permission"], record);
     }
 
     #[tokio::test]

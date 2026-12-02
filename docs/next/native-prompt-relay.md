@@ -55,7 +55,8 @@ request is answered, when the turn ends and when the driver exits.
 {"request_id": "permission-7", "tool_call_id": "call_1",
  "title": "Commit the fix", "kind": "execute",
  "input": "git commit -m fix", "input_truncated": false,
- "context": ["cwd: \"/repo\"", "sandbox_permissions: \"require_escalated\""],
+ "context": ["sandbox_permissions: \"require_escalated\"", "cwd: \"/repo\"",
+             "env: (not shown)"],
  "context_truncated": false,
  "locations": [], "received_at": 1764633600.1, "turn_id": 7,
  "nonce": 1764633590000001,
@@ -73,12 +74,23 @@ request is answered, when the turn ends and when the driver exits.
   as compact JSON (`["rm","a b"]`), so argument boundaries stay visible. Any
   other input is compact JSON. It is limited to 4096 bytes, and
   `input_truncated` reports a cut.
-- `context` holds, for an input with a `command`, every other field as one
-  `name: compact JSON` line, such as its `cwd` and any sandbox or escalation
-  request. It keeps at most 8 lines of 512 bytes; `context_truncated` reports a
-  cut or a dropped line.
+- `context` holds, for an input with a `command`, one line for each other
+  field. Only these fields show their value, as `name: compact JSON`, in this
+  order: the sandbox and escalation requests `sandbox_permissions`,
+  `with_escalated_permissions`, `dangerouslyDisableSandbox`, `sandbox` and
+  `justification`, then the working directory `cwd`, `workdir`, `directory` and
+  `dir_path`, then the time limit `timeout` and `timeout_ms`. Escalation comes
+  first so that no cut can hide it. Every other field, such as `env`, `stdin`,
+  file contents or a description, shows only its name, as `name: (not shown)`,
+  in name order. It keeps at most 8 lines of 512 bytes; `context_truncated`
+  reports a cut or a dropped line.
 - Titles are limited to 512 bytes and option names to 64 bytes, trimmed again
   after the cut.
+- Control characters, bidi controls and zero-width characters (U+061C,
+  U+200B to U+200F, U+202A to U+202E, U+2060 to U+2069 and U+FEFF) become
+  spaces in the stored title, kind, input, context, locations and option
+  names, so they can neither reorder nor hide text. The input keeps its
+  newlines and tabs and drops other control characters.
 - `turn_id` is the ACP request id of the `session/prompt` in progress, or null
   for a request that arrived while no turn was in progress.
 - `nonce` is a driver-local counter, seeded from the clock when the driver
@@ -87,12 +99,14 @@ request is answered, when the turn ends and when the driver exits.
   the earlier one is refused.
 - `options` lists only what a person can choose by digit: `1` is the first
   `allow_once` option and `2` the first `reject_once` option, with DSH's own
-  names. Other option kinds, such as `allow_always`, are not offered.
+  names. Other option kinds, such as `allow_always`, are not offered. If that
+  first option's id is empty or longer than 256 bytes, its key is left out, so
+  the request reads as `incomplete_options`.
 - `digest` is the SHA-256, as lowercase hex, of the compact JSON array
-  `["herdr-acp-permission-v1", [session_id, turn_id, request_id, tool_call_id,
-  nonce], [title, kind, input, context], [[key, option_id, kind, name], ...]]`.
-  It binds the request to its session, turn, tool call, nonce, displayed command
-  and options.
+  `["herdr-acp-permission-v2", [session_id, turn_id, request_id, tool_call_id,
+  nonce], [title, kind, input, input_truncated, context, context_truncated,
+  locations], [[key, option_id, kind, name], ...]]`, each taken from the
+  record. It binds every field of the record except `received_at`.
 - A request whose JSON-RPC id is neither a number nor a string of 1 to 256
   bytes, or whose tool call id is missing or longer than 256 bytes, has no
   digest and is never published: `pending_permission` stays null while
@@ -107,8 +121,9 @@ The pane shows the front request after a horizontal rule:
 ────────────────────────────────────────
 Permission requested: Commit the fix (execute)
   | git commit -m fix
-  + cwd: "/repo"
   + sandbox_permissions: "require_escalated"
+  + cwd: "/repo"
+  + env: (not shown)
 1 - Allow once
 2 - Reject
 ```
@@ -118,8 +133,9 @@ lines after `  + `, then one line per option. A cut or dropped line shows `…`.
 Every line except the option lines is cut to `min(120, columns - 1)` estimated
 columns, counting one column per ASCII character and two per other character,
 so no line wraps. No line keeps trailing whitespace, and control characters,
-tabs included, show as spaces. A multi-line command cannot imitate a context or
-option line, because each of its lines starts with `  | `.
+tabs included, bidi controls and zero-width characters show as spaces. A
+multi-line command cannot imitate a context or option line, because each of
+its lines starts with `  | `.
 
 The ` - ` after the digit is deliberate. Herdr's generic numbered-menu reader,
 in this server and in every earlier one, needs `.`, `)` or `]` right after the
@@ -139,15 +155,27 @@ A person can still press `1` or `2` in the pane, exactly as before.
 For a DSH conversation, `agent.prompt_answer` reads the driver's launch record
 for the native session to find the journal. It requires a blocked journal of
 that session with a published front request that can be answered remotely (see
-the refusals below). The region after the last horizontal rule must then equal
-the render of that record for the pane's current width, line for line, followed
-only by blank lines. Otherwise it returns `native_prompt_changed`; inspect again
-after the driver has rendered the request again.
+the refusals below).
+
+The journal can sit where the agent can write it, for example inside its
+workspace, so Herdr recomputes the record's digest from the record's own
+fields and the binding's native session and refuses any mismatch as
+`digest_mismatch`. A record rewritten with its digest kept is refused there,
+and one whose digest was rewritten as well is refused by the driver, which
+compares the answer with its own record. Herdr also refuses a record whose
+input or context was cut, or whose input the driver never saw, because those
+parts are neither shown nor bound.
+
+The region after the last horizontal rule must then equal the render of that
+record for the pane's current width, line for line, followed only by blank
+lines. Otherwise it returns `native_prompt_changed`; inspect again after the
+driver has rendered the request again.
 
 The preview's `options` are the record's `key` and `name`, and its `permission`
-is the published record itself. The fingerprint covers the binding, the full
-screen and that record, so decide on `permission` rather than on a separate
-read of the journal. Apply sends one bracketed paste and no digit:
+is the verified record, holding only the fields listed above. The fingerprint
+covers the binding, the full screen and that record, so decide on `permission`
+rather than on a separate read of the journal. Apply sends one bracketed paste
+and no digit:
 
 ```json
 {"digest":"…","herdr_permission_answer":1,"option_id":"allow","tool_call_id":"call_1"}
@@ -177,24 +205,29 @@ back to confirm the outcome.
 ### Refusals
 
 For the reasons below, a `native_prompt_unavailable` message reads `no
-published DSH permission request: <reason>`, and a `native_prompt_unsupported`
-message reads `DSH permission request cannot be answered remotely: <reason>`.
+published DSH permission request: <reason>`, except for `pane_too_small`, which
+reads `the DSH permission request does not fit the pane: pane_too_small`. A
+`native_prompt_unsupported` message reads `DSH permission request cannot be
+answered remotely: <reason>`.
 
 | Code | Reason | Meaning |
 | --- | --- | --- |
 | `native_prompt_unavailable` | `launch_record_unavailable`, `launch_record_mismatch`, `journal_unavailable`, `journal_mismatch`, `journal_not_blocked`, `no_pending_permission` | Nothing is published for this session now. Inspect again later. |
+| `native_prompt_unavailable` | `pane_too_small` | An option line is wider than `min(120, columns - 1)`, or the render does not fit the pane's rows. Enlarge the pane, then inspect again. |
 | `native_prompt_changed` | none | The pane does not show exactly the render, or the fingerprint changed. Inspect again. |
 | `native_prompt_unsupported` | `driver_unsupported` | The driver was started from a build that publishes no requests. |
 | `native_prompt_unsupported` | `unpublished_permission` | The request's id or tool call id is missing or too long. |
-| `native_prompt_unsupported` | `incomplete_options` | The request lacks an `allow_once` or a `reject_once` option. |
+| `native_prompt_unsupported` | `digest_mismatch` | The record does not match its digest for this session: it was rewritten, or written by a driver with another digest layout. |
+| `native_prompt_unsupported` | `incomplete_options` | The request lacks an `allow_once` or a `reject_once` option with an id of 1 to 256 bytes. |
 | `native_prompt_unsupported` | `outside_turn` | The request arrived while no turn was in progress. |
-| `native_prompt_unsupported` | `pane_too_small` | An option line is wider than `min(120, columns - 1)`, or the render does not fit the pane's rows. Enlarge the pane, then inspect again. |
+| `native_prompt_unsupported` | `input_missing` | The driver saw no `rawInput` for the tool call: the request carries only its `toolCallId`, and no earlier summary was seen or it was evicted. |
+| `native_prompt_unsupported` | `input_truncated` | The input was cut at 4096 bytes. |
+| `native_prompt_unsupported` | `context_truncated` | A context line was cut, or more than 8 lines were left out. |
 
 Every `native_prompt_unsupported` refusal lasts for as long as the request is
-pending, except `pane_too_small`; answer such a request in the pane.
-`driver_unsupported` keeps the code that the server returned for every DSH
-request before requests were published, so a caller that holds those prompts
-as manual can keep doing so.
+pending; answer such a request in the pane. `driver_unsupported` keeps the code
+that the server returned for every DSH request before requests were published,
+so a caller that holds those prompts as manual can keep doing so.
 
 ### Deploying and rolling back
 
@@ -215,8 +248,14 @@ request instead. So restart the Herdr server before starting DSH workers from a
 new build, and do not roll the server back while DSH workers from this build
 are running; stop them first, or answer their requests only in the pane.
 
-An old driver under a new server is refused with `driver_unsupported`, and
-nothing is sent.
+Hygiene must hold, as manual, any DSH preview that lacks `permission`. Only a
+server with this path returns `permission`, so that closes the window in both
+deploy orders.
+
+An old driver under a new server sends nothing either. A driver that writes the
+launch record but publishes no requests is refused with `driver_unsupported`.
+A driver older than the launch record gets `native_prompt_unavailable` with
+`launch_record_unavailable`.
 
 ### Known limits
 
@@ -231,9 +270,9 @@ nothing is sent.
   but it cannot detect either case, so do not answer DSH requests remotely on
   Windows until this is verified.
 - DSH's stderr reaches the pane unfiltered and unseen by the driver.
-- A character that the terminal drops, such as some zero-width characters, in a
-  title, command or option name keeps the render from ever matching. Such a
-  request is answered in the pane.
+- Bidi controls and zero-width characters become spaces, but another character
+  that the terminal drops or reorders in a title, command or option name keeps
+  the render from ever matching. Such a request is answered in the pane.
 
 `input_queued` records transport acceptance. Native acceptance remains
 `unverified` until the caller reads back and reconciles the native state. Clients
