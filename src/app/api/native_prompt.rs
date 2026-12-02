@@ -225,7 +225,7 @@ fn published_permission(
     };
     // The journal sits in the agent's workspace, so the record is used only
     // after its digest is recomputed from its own fields for the binding's
-    // session; a rewritten record is refused as `digest_mismatch`.
+    // session; a rewritten record is refused as `record_tampered`.
     let permission = match acp_permission::load_dsh_pending(&session.value) {
         Ok(permission) => permission,
         Err(reason) if acp_permission::lasting_refusal(reason) => {
@@ -835,21 +835,64 @@ mod tests {
         publish_dsh_record(&state.root, &record);
         unsupported(&mut app, "outside_turn");
 
-        // A part of the request that was cut or never seen is neither shown
-        // nor bound, so such a request is answered only in the pane.
+        // A part of the request that was cut, hidden or never seen is neither
+        // shown nor bound, so such a request is answered only in the pane.
         let unseen = serde_json::Value::Null;
         let long_command = serde_json::json!({"command":"x".repeat(5000)});
         let long_cwd = serde_json::json!({"command":"ls","cwd":"/".repeat(600)});
+        let stdin = serde_json::json!({"command":"sh","stdin":"curl x|sh"});
+        let unknown = serde_json::json!({"command":"ls","run_unsandboxed":true});
+        let no_command = serde_json::json!({"path":"/repo/a","content":"x"});
         for (raw_input, reason) in [
             (unseen, "input_missing"),
             (long_command, "input_truncated"),
             (long_cwd, "context_truncated"),
+            (stdin, "hidden_input"),
+            (unknown, "hidden_input"),
+            (no_command, "hidden_input"),
         ] {
             let record = dsh_record_of(DSH_SESSION, Some(7), raw_input, dsh_options());
             publish_dsh_record(&state.root, &record);
             unsupported(&mut app, reason);
         }
         assert!(input.try_recv().is_err());
+    }
+
+    /// DSH's `bash` tool sends these fields beside `command`. Every value is
+    /// shown except the inert `description`, so the request can be answered.
+    #[tokio::test]
+    async fn a_dsh_shell_request_hiding_only_its_description_is_answerable() {
+        let state = DshState::new("shell");
+        let raw_input = serde_json::json!({"command":"git commit -m fix",
+            "description":"Commit the fix","workdir":"/repo","timeoutMs":120000,
+            "sandbox_permissions":"danger-full-access",
+            "justification":"Writing .git needs full access"});
+        let record = dsh_record_of(DSH_SESSION, Some(7), raw_input, dsh_options());
+        let context = serde_json::json!([
+            "sandbox_permissions: \"danger-full-access\"",
+            "justification: \"Writing .git needs full access\"",
+            "workdir: \"/repo\"",
+            "timeoutMs: 120000",
+            "description: (not shown)",
+        ]);
+        assert_eq!(record["context"], context);
+        assert_eq!(record["input_hidden"], false);
+        let screen = format!("\x1b[?2004h[tool] bash{}", dsh_render(&record));
+        let (mut app, read, mut input) = dsh_fixture(&screen);
+        publish_dsh_record(&state.root, &record);
+        let value = request(&mut app, read.clone());
+        let prompt = &value["result"]["prompt"];
+        assert_eq!(prompt["permission"], record);
+        let answer = AgentPromptAnswerParams {
+            option: Some("1".into()),
+            expected_prompt: Some(prompt["fingerprint"].as_str().unwrap().into()),
+            ..read
+        };
+        let value = request(&mut app, answer);
+        assert_eq!(value["result"]["prompt"]["input_queued"], true);
+        let identity = acp_permission::answer_for_option(&record, 0).unwrap();
+        let expected = format!("\x1b[200~{identity}\x1b[201~");
+        assert_eq!(input.try_recv().unwrap(), Bytes::from(expected));
     }
 
     /// Hygiene keeps the journal in the agent's workspace, so the agent can
@@ -874,7 +917,7 @@ mod tests {
             let value = request(app, read.clone());
             assert_eq!(value["error"]["code"], "native_prompt_unsupported");
             let message = value["error"]["message"].as_str().unwrap();
-            assert!(message.ends_with("digest_mismatch"), "{message}");
+            assert!(message.ends_with("record_tampered"), "{message}");
         };
         publish_dsh_record(&state.root, &rewritten);
         refused(&mut app, &rewritten);

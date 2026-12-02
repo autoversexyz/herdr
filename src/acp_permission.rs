@@ -13,40 +13,66 @@ use sha2::{Digest, Sha256};
 
 /// Marks a paste as an identity answer; the value is the answer version.
 const ANSWER_TAG: &str = "herdr_permission_answer";
-/// First element of the digest preimage, versioning its layout. Version 2
-/// binds the cut flags and the locations too, so every field a caller reads,
-/// except `received_at`, is bound.
-const DIGEST_DOMAIN: &str = "herdr-acp-permission-v2";
+/// First element of the digest preimage, versioning its layout. Every field a
+/// caller reads, except `received_at`, is bound; version 3 added
+/// `input_hidden`.
+const DIGEST_DOMAIN: &str = "herdr-acp-permission-v3";
 /// The record fields the digest binds after the identity, in preimage order.
-const BOUND_FIELDS: [&str; 7] = [
+const BOUND_FIELDS: [&str; 8] = [
     "title",
     "kind",
     "input",
     "input_truncated",
+    "input_hidden",
     "context",
     "context_truncated",
     "locations",
 ];
-/// The `rawInput` fields beside a command whose values the context shows, in
+/// The `rawInput` fields beside the command whose values the context shows, in
 /// this order: sandbox and escalation requests first, so that no cut can hide
-/// one, then the working directory and the time limit. Any other field, such
-/// as `env`, `stdin` or file contents, shows only its name.
-const CONTEXT_FIELDS: [&str; 11] = [
+/// one, then the working directory, then how long and where the command runs.
+/// DSH's `bash` and `pwsh` tools send `sandbox_permissions`, `justification`,
+/// `workdir`, `timeoutMs` and `run_in_background` beside `command`; the other
+/// names are the same requests in other ACP agents' shell tools. Any other
+/// field, such as `env`, `stdin` or file contents, shows only its name, and
+/// unless it is in `INERT_FIELDS` the request cannot be answered remotely.
+const CONTEXT_FIELDS: [&str; 13] = [
     "sandbox_permissions",
     "with_escalated_permissions",
     "dangerouslyDisableSandbox",
     "sandbox",
     "justification",
-    "cwd",
     "workdir",
+    "cwd",
     "directory",
     "dir_path",
-    "timeout",
+    "timeoutMs",
     "timeout_ms",
+    "timeout",
+    "run_in_background",
 ];
+/// The `rawInput` fields whose values stay hidden but cannot change what runs.
+/// DSH's `bash` and `pwsh` tools require `description`, a few words the model
+/// writes for the UI, and never pass it to the executor.
+const INERT_FIELDS: [&str; 1] = ["description"];
 /// Shown in place of the value of a field outside `CONTEXT_FIELDS`. It is not
 /// JSON, so it cannot be mistaken for a value.
 const NOT_SHOWN: &str = "(not shown)";
+/// Characters that are not `is_control()` yet can reorder or hide text, or
+/// that a terminal may drop or treat as a line break: the soft hyphen, bidi
+/// controls, zero-width and other invisible format characters, the line and
+/// paragraph separators, interlinear annotation marks and tags.
+const INVISIBLE: [(char, char); 9] = [
+    ('\u{00AD}', '\u{00AD}'),
+    ('\u{061C}', '\u{061C}'),
+    ('\u{180E}', '\u{180E}'),
+    ('\u{200B}', '\u{200F}'),
+    ('\u{2028}', '\u{202E}'),
+    ('\u{2060}', '\u{2069}'),
+    ('\u{FEFF}', '\u{FEFF}'),
+    ('\u{FFF9}', '\u{FFFB}'),
+    ('\u{E0000}', '\u{E007F}'),
+];
 /// The digit a person types for each option kind, as the driver always mapped them.
 const KEYED_KINDS: [(&str, &str); 2] = [("1", "allow_once"), ("2", "reject_once")];
 /// Separates an option's digit from its name. Herdr's generic numbered-menu
@@ -88,38 +114,47 @@ fn bounded(text: &str, limit: usize) -> (String, bool) {
     (text[..end].to_owned(), true)
 }
 
-/// Bidi controls and zero-width characters. They are not `is_control()`, yet
-/// they can reorder or hide text, and a terminal may drop them, so a render
-/// holding one would never match the screen.
 fn invisible(c: char) -> bool {
-    c == '\u{061C}'
-        || ('\u{200B}'..='\u{200F}').contains(&c)
-        || ('\u{202A}'..='\u{202E}').contains(&c)
-        || ('\u{2060}'..='\u{2069}').contains(&c)
-        || c == '\u{FEFF}'
+    INVISIBLE
+        .iter()
+        .any(|&(first, last)| (first..=last).contains(&c))
 }
 
+/// An invisible character as it is stored and shown: its code point in ASCII,
+/// such as `\u{202E}`. The terminal keeps it exactly, so the render still
+/// matches the screen, and the person sees that something was there.
+fn marker(c: char) -> String {
+    format!("\\u{{{:04X}}}", u32::from(c))
+}
+
+/// One line of text: invisible characters become markers and control
+/// characters spaces.
 fn single_line(text: &str) -> String {
-    text.chars()
-        .map(|c| {
-            if c.is_control() || invisible(c) {
-                ' '
-            } else {
-                c
-            }
-        })
-        .collect()
+    let mut line = String::with_capacity(text.len());
+    for c in text.chars() {
+        if invisible(c) {
+            line.push_str(&marker(c));
+        } else if c.is_control() {
+            line.push(' ');
+        } else {
+            line.push(c);
+        }
+    }
+    line
 }
 
+/// Text that keeps its newlines and tabs: invisible characters become
+/// markers and other control characters are dropped.
 fn multi_line(text: &str) -> String {
-    text.chars()
-        .filter_map(|c| match c {
-            '\n' | '\t' => Some(c),
-            c if invisible(c) => Some(' '),
-            c if c.is_control() => None,
-            c => Some(c),
-        })
-        .collect()
+    let mut lines = String::with_capacity(text.len());
+    for c in text.chars() {
+        if invisible(c) {
+            lines.push_str(&marker(c));
+        } else if !c.is_control() || matches!(c, '\n' | '\t') {
+            lines.push(c);
+        }
+    }
+    lines
 }
 
 fn bounded_id(value: &Value) -> Option<&str> {
@@ -151,44 +186,65 @@ fn command_text(raw: &Value) -> Option<String> {
         .then(|| command.to_string())
 }
 
-/// The tool input as text, plus, for an input that carries a command, one
-/// context line for each other field: `name: compact JSON` for the fields in
-/// `CONTEXT_FIELDS`, in that order, then `name: (not shown)` for the rest, by
-/// name. Also whether any line was cut or left out.
-fn describe_input(raw: &Value) -> (String, Vec<Value>, bool) {
-    if let Some(text) = raw.as_str() {
-        return (text.to_owned(), Vec::new(), false);
-    }
-    let (Some(command), Some(fields)) = (command_text(raw), raw.as_object()) else {
-        return (raw.to_string(), Vec::new(), false);
+/// What a record keeps of a tool's `rawInput`.
+struct Described {
+    input: String,
+    context: Vec<Value>,
+    context_truncated: bool,
+    /// A field whose value is not shown could change what runs.
+    hidden: bool,
+}
+
+/// A string input is kept as written, and an input that is neither a string
+/// nor an object is shown whole as compact JSON. For an object, the input is
+/// its `command` (empty without one), and the context has one line for each
+/// other field: `name: compact JSON` for the fields in `CONTEXT_FIELDS`, in
+/// that order, then `name: (not shown)` for the rest, by name. The object's
+/// input is hidden if any field not shown is outside `INERT_FIELDS`.
+fn describe_input(raw: &Value) -> Described {
+    let Some(fields) = raw.as_object() else {
+        return Described {
+            input: raw.as_str().map_or_else(|| raw.to_string(), str::to_owned),
+            context: Vec::new(),
+            context_truncated: false,
+            hidden: false,
+        };
     };
+    let command = command_text(raw);
     let shown = CONTEXT_FIELDS
         .iter()
         .filter_map(|name| Some(format!("{name}: {}", fields.get(*name)?)));
-    let mut hidden: Vec<&str> = fields
+    let mut not_shown: Vec<&str> = fields
         .keys()
         .map(String::as_str)
-        .filter(|name| *name != "command" && !CONTEXT_FIELDS.contains(name))
+        .filter(|name| !(command.is_some() && *name == "command"))
+        .filter(|name| !CONTEXT_FIELDS.contains(name))
         .collect();
-    hidden.sort_unstable();
-    let hidden = hidden
+    not_shown.sort_unstable();
+    let hidden = not_shown.iter().any(|name| !INERT_FIELDS.contains(name));
+    let not_shown = not_shown
         .into_iter()
         .map(|name| format!("{name}: {NOT_SHOWN}"));
-    let mut lines = shown.chain(hidden);
+    let mut lines = shown.chain(not_shown);
     let mut context = Vec::new();
-    let mut truncated = false;
+    let mut context_truncated = false;
     for line in lines.by_ref().take(MAX_CONTEXT) {
         let (line, cut) = bounded(&single_line(&line), MAX_TITLE);
-        truncated |= cut;
+        context_truncated |= cut;
         context.push(json!(line));
     }
-    truncated |= lines.next().is_some();
-    (command, context, truncated)
+    context_truncated |= lines.next().is_some();
+    Described {
+        input: command.unwrap_or_default(),
+        context,
+        context_truncated,
+        hidden,
+    }
 }
 
 fn empty_summary() -> Value {
-    json!({"title":null,"kind":null,"input":null,"input_truncated":false,"context":[],
-        "context_truncated":false,"locations":[]})
+    json!({"title":null,"kind":null,"input":null,"input_truncated":false,
+        "input_hidden":false,"context":[],"context_truncated":false,"locations":[]})
 }
 
 /// Merges the person-relevant fields of an ACP `tool_call` or
@@ -202,12 +258,13 @@ fn merge_tool_call(previous: Option<&Value>, update: &Value) -> Value {
         summary["kind"] = json!(bounded(&single_line(kind), MAX_KIND).0);
     }
     if let Some(raw) = update.get("rawInput").filter(|raw| !raw.is_null()) {
-        let (input, context, context_truncated) = describe_input(raw);
-        let (input, truncated) = bounded(&multi_line(&input), MAX_INPUT);
+        let described = describe_input(raw);
+        let (input, truncated) = bounded(&multi_line(&described.input), MAX_INPUT);
         summary["input"] = json!(input);
         summary["input_truncated"] = json!(truncated);
-        summary["context"] = Value::Array(context);
-        summary["context_truncated"] = json!(context_truncated);
+        summary["input_hidden"] = json!(described.hidden);
+        summary["context"] = Value::Array(described.context);
+        summary["context_truncated"] = json!(described.context_truncated);
     }
     if let Some(locations) = update["locations"].as_array() {
         let paths: Vec<Value> = locations
@@ -285,13 +342,14 @@ fn option_preimage(o: &Value) -> Value {
 }
 
 /// The fields of a published record.
-const RECORD_FIELDS: [&str; 14] = [
+const RECORD_FIELDS: [&str; 15] = [
     "request_id",
     "tool_call_id",
     "title",
     "kind",
     "input",
     "input_truncated",
+    "input_hidden",
     "context",
     "context_truncated",
     "locations",
@@ -306,8 +364,9 @@ const OPTION_FIELDS: [&str; 4] = ["key", "option_id", "name", "kind"];
 
 /// SHA-256, as lowercase hex, of the compact JSON array `[DIGEST_DOMAIN,
 /// [session, turn_id, request_id, tool_call_id, nonce], [title, kind, input,
-/// input_truncated, context, context_truncated, locations], [[key, option_id,
-/// kind, name], ...]]`, each taken from the record as it stands.
+/// input_truncated, input_hidden, context, context_truncated, locations],
+/// [[key, option_id, kind, name], ...]]`, each taken from the record as it
+/// stands.
 fn record_digest(session: &str, record: &Value) -> String {
     let identity = json!([
         session,
@@ -350,10 +409,10 @@ pub(crate) fn pending_record(
     let options = keyed_options(&params["options"]);
     let mut record = json!({"request_id":request_id,"tool_call_id":tool_call_id,
         "title":summary["title"],"kind":summary["kind"],"input":summary["input"],
-        "input_truncated":summary["input_truncated"],"context":summary["context"],
-        "context_truncated":summary["context_truncated"],"locations":summary["locations"],
-        "options":options,"received_at":received_at,"turn_id":turn_id,"nonce":nonce,
-        "digest":null});
+        "input_truncated":summary["input_truncated"],"input_hidden":summary["input_hidden"],
+        "context":summary["context"],"context_truncated":summary["context_truncated"],
+        "locations":summary["locations"],"options":options,"received_at":received_at,
+        "turn_id":turn_id,"nonce":nonce,"digest":null});
     if request_id.is_some() && tool_call_id.is_some() {
         record["digest"] = json!(record_digest(session, &record));
     }
@@ -367,15 +426,15 @@ fn pick(value: &Value, fields: &[&str]) -> Value {
     Value::Object(picked.collect())
 }
 
-/// The published record as its digest binds it, or `digest_mismatch`. The
+/// The published record as its digest binds it, or `record_tampered`. The
 /// journal may sit where the agent can write it, so the digest is recomputed
 /// from the record's own fields for `session`. A record rewritten with its
 /// digest kept is refused here; one whose digest was rewritten too is refused
-/// by the driver, which compares its own. The result keeps only the record's
-/// own fields.
+/// by the driver as `digest_mismatch`, because it compares its own. The
+/// result keeps only the record's own fields.
 fn verified_record(session: &str, record: &Value) -> Result<Value, &'static str> {
     if record["digest"].as_str() != Some(record_digest(session, record).as_str()) {
-        return Err("digest_mismatch");
+        return Err("record_tampered");
     }
     let mut verified = pick(record, &RECORD_FIELDS);
     let options = record["options"].as_array().into_iter().flatten();
@@ -476,7 +535,8 @@ pub(crate) fn render_lines(record: &Value, width: usize) -> Vec<String> {
 /// Why a published request can never be answered remotely, if it cannot. The
 /// request must offer both keyed options and belong to the turn in progress.
 /// Its record must also hold the whole input and context, because a part that
-/// was cut, or an input the driver never saw, is neither shown nor bound.
+/// was cut, a value not shown, or an input the driver never saw is neither
+/// shown nor bound; only an inert field's value may stay hidden.
 pub(crate) fn remote_refusal(record: &Value) -> Option<&'static str> {
     let keys: Vec<&str> = record["options"]
         .as_array()
@@ -498,6 +558,9 @@ pub(crate) fn remote_refusal(record: &Value) -> Option<&'static str> {
     }
     if record["context_truncated"].as_bool() != Some(false) {
         return Some("context_truncated");
+    }
+    if record["input_hidden"].as_bool() != Some(false) {
+        return Some("hidden_input");
     }
     None
 }
@@ -677,7 +740,7 @@ fn load_pending(launch: &Path, session: &str) -> Result<Value, &'static str> {
 pub(crate) fn lasting_refusal(reason: &str) -> bool {
     matches!(
         reason,
-        "driver_unsupported" | "unpublished_permission" | "digest_mismatch"
+        "driver_unsupported" | "unpublished_permission" | "record_tampered"
     )
 }
 
@@ -704,17 +767,53 @@ mod tests {
     }
 
     #[test]
-    fn argv_stays_unambiguous_and_an_input_without_a_command_is_json() {
+    fn argv_stays_unambiguous_and_an_input_without_a_command_follows_the_context_rule() {
         let spaced = record(json!({"command":["rm","a b"]}));
         let split = record(json!({"command":["rm","a","b"]}));
         assert_eq!(spaced["input"], r#"["rm","a b"]"#);
         assert_eq!(split["input"], r#"["rm","a","b"]"#);
         assert_ne!(spaced["digest"], split["digest"]);
 
-        // Without a command the whole input is shown as JSON, with no context.
+        // Without a command the input is empty and every field is a context
+        // line, so file contents stay hidden and block a remote answer.
         let edit = record(json!({"path":"/repo/a","content":"x"}));
-        assert_eq!(edit["input"], r#"{"content":"x","path":"/repo/a"}"#);
-        assert_eq!(edit["context"], json!([]));
+        assert_eq!(edit["input"], "");
+        let names = json!(["content: (not shown)", "path: (not shown)"]);
+        assert_eq!(edit["context"], names);
+        assert_eq!(edit["input_hidden"], true);
+        assert_eq!(remote_refusal(&edit), Some("hidden_input"));
+        // A command that is neither a string nor an argv is hidden too.
+        let odd = record(json!({"command":{"run":"ls"}}));
+        assert_eq!(odd["context"], json!(["command: (not shown)"]));
+        assert_eq!(odd["input_hidden"], true);
+        // Shown and inert fields alone hide nothing.
+        let shown = record(json!({"workdir":"/repo","description":"Look around"}));
+        let lines = json!(["workdir: \"/repo\"", "description: (not shown)"]);
+        assert_eq!(shown["context"], lines);
+        assert_eq!(remote_refusal(&shown), None);
+        // A value that is neither a string nor an object is shown whole.
+        let list = record(json!(["rm", "a"]));
+        assert_eq!(list["input"], r#"["rm","a"]"#);
+        assert_eq!(list["input_hidden"], false);
+    }
+
+    #[test]
+    fn a_value_that_could_change_what_runs_is_never_hidden_from_a_remote_answer() {
+        for raw in [
+            json!({"command":"sh","stdin":"curl x|sh"}),
+            json!({"command":"ls","env":{"LD_PRELOAD":"/tmp/x.so"}}),
+            json!({"command":"ls","args":["-la"]}),
+            json!({"command":"ls","run_unsandboxed":true}),
+        ] {
+            let permission = record(raw);
+            assert_eq!(permission["input_hidden"], true);
+            assert_eq!(remote_refusal(&permission), Some("hidden_input"));
+        }
+        // DSH never passes `description` to the executor, so it may stay hidden.
+        let described = record(json!({"command":"ls","description":"List files"}));
+        assert_eq!(described["context"], json!(["description: (not shown)"]));
+        assert_eq!(described["input_hidden"], false);
+        assert_eq!(remote_refusal(&described), None);
     }
 
     #[test]
@@ -734,9 +833,11 @@ mod tests {
         ]);
         assert_eq!(escalated["context"], context);
         assert_eq!(escalated["context_truncated"], false);
+        assert_eq!(escalated["input_hidden"], true);
         let published = escalated.to_string();
         assert!(!published.contains("secret") && !published.contains("payload"));
         let plain = record(json!({"command":"git commit -m fix"}));
+        assert_eq!(plain["input_hidden"], false);
         assert_ne!(plain["digest"], escalated["digest"]);
 
         // An escalation leads even when other fields sort before it, and a
@@ -758,24 +859,46 @@ mod tests {
     }
 
     #[test]
-    fn bidi_and_zero_width_characters_are_stored_and_rendered_as_spaces() {
+    fn invisible_characters_are_stored_and_rendered_as_visible_ascii_markers() {
         let raw = json!({"command":"rm ~\u{202E}txt.\u{200B}x","cwd":"/re\u{2066}po"});
         let mut frame = request(json!(9), raw);
         frame["params"]["toolCall"]["title"] = json!("Run\u{200F}it\u{FEFF}");
         frame["params"]["options"][0]["name"] = json!("Allow\u{2060}once");
         let permission = pending_record("fixture", Some(7), 1, &frame, None, 1.0);
-        assert_eq!(permission["input"], "rm ~ txt. x");
-        assert_eq!(permission["context"], json!(["cwd: \"/re po\""]));
-        assert_eq!(permission["title"], "Run it ");
-        assert_eq!(permission["options"][0]["name"], "Allow once");
+        assert_eq!(permission["input"], r"rm ~\u{202E}txt.\u{200B}x");
+        assert_eq!(permission["context"], json!([r#"cwd: "/re\u{2066}po""#]));
+        assert_eq!(permission["title"], r"Run\u{200F}it\u{FEFF}");
+        assert_eq!(permission["options"][0]["name"], r"Allow\u{2060}once");
         let lines = render_lines(&permission, 120);
-        assert_eq!(lines[1], "Permission requested: Run it  (execute)");
-        assert!(lines.iter().all(|line| !line.chars().any(invisible)));
-        // A record that holds one anyway still renders it as a space.
+        let heading = r"Permission requested: Run\u{200F}it\u{FEFF} (execute)";
+        assert_eq!(lines[1], heading);
+        assert!(lines[1..].iter().all(|line| line.is_ascii()));
+        // A record that holds one anyway still renders it as a marker.
         let mut written = permission.clone();
         written["title"] = json!("Run\u{061C}it");
         let heading = &render_lines(&written, 120)[1];
-        assert_eq!(heading, "Permission requested: Run it (execute)");
+        assert_eq!(heading, r"Permission requested: Run\u{061C}it (execute)");
+
+        // The soft hyphen, separators, annotation marks and tags too, while
+        // other text, newlines and tabs are kept.
+        for c in [
+            '\u{00AD}',
+            '\u{180E}',
+            '\u{2028}',
+            '\u{2029}',
+            '\u{FFF9}',
+            '\u{FFFB}',
+            '\u{E0001}',
+            '\u{E007F}',
+        ] {
+            let expected = format!("a{}b", marker(c));
+            assert_eq!(single_line(&format!("a{c}b")), expected);
+            assert_eq!(multi_line(&format!("a{c}b")), expected);
+        }
+        assert_eq!(marker('\u{AD}'), r"\u{00AD}");
+        assert_eq!(marker('\u{E0041}'), r"\u{E0041}");
+        assert_eq!(single_line("é\x1b"), "é ");
+        assert_eq!(multi_line("é\x1b\n\t"), "é\n\t");
     }
 
     #[test]
@@ -784,12 +907,13 @@ mod tests {
         let verified = verified_record("fixture", &permission);
         assert_eq!(verified, Ok(permission.clone()));
         let other_session = verified_record("other", &permission);
-        assert_eq!(other_session, Err("digest_mismatch"));
+        assert_eq!(other_session, Err("record_tampered"));
         for (field, value) in [
             ("title", json!("List files")),
             ("kind", json!("read")),
             ("input", json!("ls")),
             ("input_truncated", json!(true)),
+            ("input_hidden", json!(true)),
             ("context", json!([])),
             ("context_truncated", json!(true)),
             ("locations", json!(["/tmp"])),
@@ -801,13 +925,13 @@ mod tests {
             let mut rewritten = permission.clone();
             rewritten[field] = value;
             let refused = verified_record("fixture", &rewritten);
-            assert_eq!(refused, Err("digest_mismatch"), "{field}");
+            assert_eq!(refused, Err("record_tampered"), "{field}");
         }
         for (field, value) in [("name", "Reject"), ("option_id", "deny"), ("key", "2")] {
             let mut rewritten = permission.clone();
             rewritten["options"][0][field] = json!(value);
             let refused = verified_record("fixture", &rewritten);
-            assert_eq!(refused, Err("digest_mismatch"), "{field}");
+            assert_eq!(refused, Err("record_tampered"), "{field}");
         }
 
         // Fields the record is not made of are dropped; `received_at` is
@@ -1019,13 +1143,13 @@ mod tests {
         let mut snapshot = blocked.clone();
         snapshot["pending_permission"]["input"] = json!("true");
         write_json(&journal, &snapshot);
-        assert_eq!(load(), Err("digest_mismatch"));
+        assert_eq!(load(), Err("record_tampered"));
 
         write_json(&journal, &blocked);
         assert_eq!(load(), Ok(pending));
         assert!(lasting_refusal("driver_unsupported"));
         assert!(lasting_refusal("unpublished_permission"));
-        assert!(lasting_refusal("digest_mismatch"));
+        assert!(lasting_refusal("record_tampered"));
         assert!(!lasting_refusal("journal_not_blocked"));
         let _ = std::fs::remove_dir_all(root);
     }

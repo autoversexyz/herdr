@@ -52,45 +52,67 @@ latest answer as `last_permission_answer`. The record is cleared when the
 request is answered, when the turn ends and when the driver exits.
 
 ```json
-{"request_id": "permission-7", "tool_call_id": "call_1",
- "title": "Commit the fix", "kind": "execute",
- "input": "git commit -m fix", "input_truncated": false,
- "context": ["sandbox_permissions: \"require_escalated\"", "cwd: \"/repo\"",
-             "env: (not shown)"],
+{"request_id": 3, "tool_call_id": "call_1",
+ "title": "bash", "kind": "other",
+ "input": "git commit -m fix", "input_truncated": false, "input_hidden": false,
+ "context": ["sandbox_permissions: \"danger-full-access\"",
+             "justification: \"Writing .git needs full access\"",
+             "workdir: \"/repo\"", "description: (not shown)"],
  "context_truncated": false,
  "locations": [], "received_at": 1764633600.1, "turn_id": 7,
  "nonce": 1764633590000001,
  "options": [
-   {"key": "1", "option_id": "allow", "name": "Allow once", "kind": "allow_once"},
-   {"key": "2", "option_id": "deny", "name": "Reject", "kind": "reject_once"}],
+   {"key": "1", "option_id": "allow-once", "name": "Allow once", "kind": "allow_once"},
+   {"key": "2", "option_id": "reject-once", "name": "Reject", "kind": "reject_once"}],
  "digest": "<64 lowercase hex>"}
 ```
 
 - `title`, `kind`, `input`, `context` and `locations` come from the request's
   `toolCall` and the earlier `tool_call` and `tool_call_update` session updates
   for the same `toolCallId`. The driver keeps at most 64 such summaries per turn.
-- `input` is the tool's `rawInput` as text. A string input is kept as written.
-  Otherwise its `command` is used: a string as written, or an array of strings
-  as compact JSON (`["rm","a b"]`), so argument boundaries stay visible. Any
-  other input is compact JSON. It is limited to 4096 bytes, and
+  DSH sends the tool's arguments as `rawInput` on its `tool_call` and only the
+  `toolCallId` on the permission request.
+- `input` is the tool's `rawInput` as text. A string input is kept as written,
+  and an input that is neither a string nor an object is compact JSON. For an
+  object, the input is its `command`: a string as written, or an array of
+  strings as compact JSON (`["rm","a b"]`), so argument boundaries stay
+  visible. An object without such a `command` has an empty input, and all its
+  fields go to `context`. The input is limited to 4096 bytes, and
   `input_truncated` reports a cut.
-- `context` holds, for an input with a `command`, one line for each other
-  field. Only these fields show their value, as `name: compact JSON`, in this
-  order: the sandbox and escalation requests `sandbox_permissions`,
-  `with_escalated_permissions`, `dangerouslyDisableSandbox`, `sandbox` and
-  `justification`, then the working directory `cwd`, `workdir`, `directory` and
-  `dir_path`, then the time limit `timeout` and `timeout_ms`. Escalation comes
-  first so that no cut can hide it. Every other field, such as `env`, `stdin`,
-  file contents or a description, shows only its name, as `name: (not shown)`,
-  in name order. It keeps at most 8 lines of 512 bytes; `context_truncated`
-  reports a cut or a dropped line.
+- `context` holds one line for each other field of an object input. Only these
+  fields show their value, as `name: compact JSON`, in this order:
+  - the sandbox and escalation requests `sandbox_permissions`,
+    `with_escalated_permissions`, `dangerouslyDisableSandbox`, `sandbox` and
+    `justification`, first so that no cut can hide them;
+  - the working directory `workdir`, `cwd`, `directory` and `dir_path`;
+  - how long and where the command runs: `timeoutMs`, `timeout_ms`, `timeout`
+    and `run_in_background`.
+
+  Every other field, such as `env`, `stdin`, `args`, file contents or a
+  description, shows only its name, as `name: (not shown)`, in name order. The
+  context keeps at most 8 lines of 512 bytes; `context_truncated` reports a cut
+  or a dropped line.
+- `input_hidden` is true when a field whose value is not shown could change
+  what runs, which is any such field except `description`. Such a request is
+  never answered remotely.
+- DSH's `bash` and `pwsh` tools take `command`, `description`, `timeoutMs`,
+  `workdir`, `run_in_background`, `sandbox_permissions` (`workspace-write` or
+  `danger-full-access`) and `justification`, and DSH asks permission only for
+  a `sandbox_permissions` wider than the session's mode. DSH writes
+  `description` for its UI and never passes it to the command, so it is the
+  one field that may stay hidden. The other names in the list are the same
+  requests in other ACP agents' shell tools. DSH's `write` and `edit` tools
+  take a path and file contents rather than a `command`, so their requests are
+  answered only in the pane.
 - Titles are limited to 512 bytes and option names to 64 bytes, trimmed again
   after the cut.
-- Control characters, bidi controls and zero-width characters (U+061C,
-  U+200B to U+200F, U+202A to U+202E, U+2060 to U+2069 and U+FEFF) become
-  spaces in the stored title, kind, input, context, locations and option
-  names, so they can neither reorder nor hide text. The input keeps its
-  newlines and tabs and drops other control characters.
+- Invisible characters become visible ASCII markers, such as `\u{202E}`, in
+  the stored title, kind, input, context, locations and option names, so they
+  can neither reorder nor hide text and the terminal keeps them exactly. These
+  are the soft hyphen U+00AD, U+061C, U+180E, U+200B to U+200F, the separators
+  and bidi controls U+2028 to U+202E, U+2060 to U+2069, U+FEFF, U+FFF9 to
+  U+FFFB and the tags U+E0000 to U+E007F. Control characters become spaces,
+  except that the input keeps its newlines and tabs and drops the others.
 - `turn_id` is the ACP request id of the `session/prompt` in progress, or null
   for a request that arrived while no turn was in progress.
 - `nonce` is a driver-local counter, seeded from the clock when the driver
@@ -103,10 +125,11 @@ request is answered, when the turn ends and when the driver exits.
   first option's id is empty or longer than 256 bytes, its key is left out, so
   the request reads as `incomplete_options`.
 - `digest` is the SHA-256, as lowercase hex, of the compact JSON array
-  `["herdr-acp-permission-v2", [session_id, turn_id, request_id, tool_call_id,
-  nonce], [title, kind, input, input_truncated, context, context_truncated,
-  locations], [[key, option_id, kind, name], ...]]`, each taken from the
-  record. It binds every field of the record except `received_at`.
+  `["herdr-acp-permission-v3", [session_id, turn_id, request_id, tool_call_id,
+  nonce], [title, kind, input, input_truncated, input_hidden, context,
+  context_truncated, locations], [[key, option_id, kind, name], ...]]`, each
+  taken from the record. It binds every field of the record except
+  `received_at`.
 - A request whose JSON-RPC id is neither a number nor a string of 1 to 256
   bytes, or whose tool call id is missing or longer than 256 bytes, has no
   digest and is never published: `pending_permission` stays null while
@@ -119,11 +142,12 @@ The pane shows the front request after a horizontal rule:
 
 ```text
 ────────────────────────────────────────
-Permission requested: Commit the fix (execute)
+Permission requested: bash (other)
   | git commit -m fix
-  + sandbox_permissions: "require_escalated"
-  + cwd: "/repo"
-  + env: (not shown)
+  + sandbox_permissions: "danger-full-access"
+  + justification: "Writing .git needs full access"
+  + workdir: "/repo"
+  + description: (not shown)
 1 - Allow once
 2 - Reject
 ```
@@ -132,8 +156,8 @@ That is the heading, up to six input lines after `  | `, up to four context
 lines after `  + `, then one line per option. A cut or dropped line shows `…`.
 Every line except the option lines is cut to `min(120, columns - 1)` estimated
 columns, counting one column per ASCII character and two per other character,
-so no line wraps. No line keeps trailing whitespace, and control characters,
-tabs included, bidi controls and zero-width characters show as spaces. A
+so no line wraps. No line keeps trailing whitespace, control characters, tabs
+included, show as spaces, and invisible characters show as their markers. A
 multi-line command cannot imitate a context or option line, because each of
 its lines starts with `  | `.
 
@@ -160,11 +184,13 @@ the refusals below).
 The journal can sit where the agent can write it, for example inside its
 workspace, so Herdr recomputes the record's digest from the record's own
 fields and the binding's native session and refuses any mismatch as
-`digest_mismatch`. A record rewritten with its digest kept is refused there,
-and one whose digest was rewritten as well is refused by the driver, which
-compares the answer with its own record. Herdr also refuses a record whose
-input or context was cut, or whose input the driver never saw, because those
-parts are neither shown nor bound.
+`record_tampered`, a reason of its own so that a forged journal stands out. A
+record rewritten with its digest kept is refused there, and one whose digest
+was rewritten as well is refused by the driver as `digest_mismatch`, because
+the driver compares the answer with its own record. Herdr also refuses a record
+whose input or context was cut, whose input the driver never saw, or that
+hides a value other than `description`, because those parts are neither shown
+nor bound.
 
 The region after the last horizontal rule must then equal the render of that
 record for the pane's current width, line for line, followed only by blank
@@ -178,7 +204,7 @@ rather than on a separate read of the journal. Apply sends one bracketed paste
 and no digit:
 
 ```json
-{"digest":"…","herdr_permission_answer":1,"option_id":"allow","tool_call_id":"call_1"}
+{"digest":"…","herdr_permission_answer":1,"option_id":"allow-once","tool_call_id":"call_1"}
 ```
 
 If the pane has not enabled bracketed paste, Apply returns
@@ -217,12 +243,13 @@ answered remotely: <reason>`.
 | `native_prompt_changed` | none | The pane does not show exactly the render, or the fingerprint changed. Inspect again. |
 | `native_prompt_unsupported` | `driver_unsupported` | The driver was started from a build that publishes no requests. |
 | `native_prompt_unsupported` | `unpublished_permission` | The request's id or tool call id is missing or too long. |
-| `native_prompt_unsupported` | `digest_mismatch` | The record does not match its digest for this session: it was rewritten, or written by a driver with another digest layout. |
+| `native_prompt_unsupported` | `record_tampered` | The record does not match its digest for this session: the journal was rewritten, or a driver with another digest layout wrote it. Treat it as a security signal. |
 | `native_prompt_unsupported` | `incomplete_options` | The request lacks an `allow_once` or a `reject_once` option with an id of 1 to 256 bytes. |
 | `native_prompt_unsupported` | `outside_turn` | The request arrived while no turn was in progress. |
 | `native_prompt_unsupported` | `input_missing` | The driver saw no `rawInput` for the tool call: the request carries only its `toolCallId`, and no earlier summary was seen or it was evicted. |
 | `native_prompt_unsupported` | `input_truncated` | The input was cut at 4096 bytes. |
-| `native_prompt_unsupported` | `context_truncated` | A context line was cut, or more than 8 lines were left out. |
+| `native_prompt_unsupported` | `context_truncated` | A context line was cut, or the input has more than 8 fields beside its command. |
+| `native_prompt_unsupported` | `hidden_input` | A field whose value is not shown could change what runs: any field outside the context list except `description`, such as `stdin`, `env`, `args`, file contents or an unknown escalation field. |
 
 Every `native_prompt_unsupported` refusal lasts for as long as the request is
 pending; answer such a request in the pane. `driver_unsupported` keeps the code
@@ -270,9 +297,12 @@ A driver older than the launch record gets `native_prompt_unavailable` with
   but it cannot detect either case, so do not answer DSH requests remotely on
   Windows until this is verified.
 - DSH's stderr reaches the pane unfiltered and unseen by the driver.
-- Bidi controls and zero-width characters become spaces, but another character
-  that the terminal drops or reorders in a title, command or option name keeps
-  the render from ever matching. Such a request is answered in the pane.
+- Invisible characters become markers, but another character that the
+  terminal drops or reorders in a title, command or option name keeps the
+  render from ever matching. Such a request is answered in the pane.
+- A person at the pane sees the same render, so a value that is not shown,
+  such as a file's new contents, is hidden from them too. Before requests were
+  published, the pane showed only the title.
 
 `input_queued` records transport acceptance. Native acceptance remains
 `unverified` until the caller reads back and reconciles the native state. Clients
