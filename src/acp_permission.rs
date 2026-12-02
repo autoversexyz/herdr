@@ -91,7 +91,10 @@ fn command_text(raw: &Value) -> Option<String> {
         return Some(text.to_owned());
     }
     let parts = command.as_array()?;
-    parts.iter().all(Value::is_string).then(|| command.to_string())
+    parts
+        .iter()
+        .all(Value::is_string)
+        .then(|| command.to_string())
 }
 
 /// The tool input as text, plus one `name: compact JSON` line for each other
