@@ -20,6 +20,9 @@ use crate::acp_permission as acp;
 const MAX_FRAME: usize = 1024 * 1024;
 const MAX_TEXT: usize = 128 * 1024;
 const CONTROL_TIMEOUT: Duration = Duration::from_secs(45);
+/// How long output printed after a permission render must pause before the
+/// driver renders the request again.
+const RERENDER_QUIET: Duration = Duration::from_millis(250);
 
 fn invalid(message: impl Into<String>) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message.into())
@@ -34,6 +37,14 @@ fn safe_text(text: &str) -> String {
     text.chars()
         .filter(|c| !c.is_control() || matches!(c, '\n' | '\t'))
         .collect()
+}
+/// A reported terminal width; a terminal that reports 0 columns has none.
+fn known_cols(cols: u16) -> usize {
+    if cols == 0 {
+        usize::MAX
+    } else {
+        usize::from(cols)
+    }
 }
 
 pub(crate) enum Invocation {
@@ -198,6 +209,13 @@ struct Driver {
     snapshot: Value,
     permissions: VecDeque<PendingPermission>,
     tool_calls: VecDeque<(String, Value)>,
+    /// The last permission request's nonce. It starts from the clock, so a
+    /// restarted driver in the same pane does not repeat one.
+    permission_nonce: u64,
+    /// The pane width that permission renders are cut to.
+    render_cols: usize,
+    /// When output was last printed after the shown permission render.
+    obscured_at: Option<Instant>,
     turn: Option<u64>,
     reply: String,
     reply_truncated: bool,
@@ -217,6 +235,9 @@ impl Driver {
                 "pending_permission":null,"pending_permission_count":0}),
             permissions: VecDeque::new(),
             tool_calls: VecDeque::new(),
+            permission_nonce: (now() * 1_000_000.0) as u64,
+            render_cols: usize::MAX,
+            obscured_at: None,
             turn: None,
             reply: String::new(),
             reply_truncated: false,
@@ -311,6 +332,7 @@ impl Driver {
                 }
                 Err(mpsc::RecvTimeoutError::Timeout) => {}
             }
+            self.rerender_if_quiet(Instant::now());
             if timeout.is_some_and(|limit| started.elapsed() >= limit) {
                 return Err(io::Error::new(
                     io::ErrorKind::TimedOut,
@@ -324,6 +346,9 @@ impl Driver {
                     if let Some(answer) = acp::parse_answer(text) {
                         self.permission_answer(answer)?;
                     }
+                }
+                if let Event::Resize(cols, _) = input {
+                    self.resized(cols);
                 }
                 if let Event::Key(key) = input {
                     if key.kind != event::KeyEventKind::Press {
@@ -360,6 +385,7 @@ impl Driver {
                         if let Some(text) = update["content"]["text"].as_str() {
                             print!("{}", safe_text(text).replace('\n', "\r\n"));
                             io::stdout().flush()?;
+                            self.obscured();
                             if self.prompt.is_some() {
                                 if self.reply.len() + text.len() <= MAX_TEXT {
                                     self.reply.push_str(text);
@@ -382,6 +408,7 @@ impl Driver {
                     Some("tool_call") => {
                         if let Some(title) = update["title"].as_str() {
                             println!("\r\n[tool] {}\r", safe_text(title));
+                            self.obscured();
                         }
                         acp::remember_tool_call(&mut self.tool_calls, update);
                     }
@@ -398,9 +425,11 @@ impl Driver {
                 if self.permissions.len() >= 16 {
                     return Err(invalid("too many pending permission requests"));
                 }
+                self.permission_nonce += 1;
+                let (turn, nonce) = (self.turn, self.permission_nonce);
                 let tool_call_id = &frame["params"]["toolCall"]["toolCallId"];
                 let known = acp::known_tool_call(&self.tool_calls, tool_call_id);
-                let record = acp::pending_record(&self.session, self.turn, &frame, known, now());
+                let record = acp::pending_record(&self.session, turn, nonce, &frame, known, now());
                 self.permissions.push_back(PendingPermission {
                     request: frame,
                     record,
@@ -417,9 +446,11 @@ impl Driver {
         Ok(())
     }
     /// Mirrors the front request into the journal snapshot; callers save it.
+    /// A request without a bounded identity is counted but never published.
     fn sync_pending(&mut self) {
-        let front = self.permissions.front();
-        self.snapshot["pending_permission"] = front.map_or(Value::Null, |p| p.record.clone());
+        let front = self.permissions.front().map(|pending| &pending.record);
+        let published = front.filter(|record| acp::publishable(record)).cloned();
+        self.snapshot["pending_permission"] = published.unwrap_or(Value::Null);
         self.snapshot["pending_permission_count"] = json!(self.permissions.len());
     }
     /// A settled turn takes its permission requests and tool calls with it.
@@ -427,12 +458,38 @@ impl Driver {
         self.turn = None;
         self.permissions.clear();
         self.tool_calls.clear();
+        self.obscured_at = None;
         self.sync_pending();
     }
-    fn show_permission(&self) {
+    /// Renders the front request after a rule, cut to the pane's width. The
+    /// pane then ends with exactly this render, which a remote answer requires.
+    fn show_permission(&mut self) {
+        self.obscured_at = None;
         if let Some(pending) = self.permissions.front() {
-            let lines = acp::render_lines(&pending.record);
+            let width = acp::render_width(self.render_cols);
+            let lines = acp::render_lines(&pending.record, width);
             println!("\r\n{}\r", lines.join("\r\n"));
+        }
+    }
+    /// Notes output printed after the shown render. Until the request is
+    /// rendered again, the pane no longer shows it last.
+    fn obscured(&mut self) {
+        if !self.permissions.is_empty() {
+            self.obscured_at = Some(Instant::now());
+        }
+    }
+    /// Renders the front request again once output after it has paused.
+    fn rerender_if_quiet(&mut self, now: Instant) {
+        let quiet = |at| now.saturating_duration_since(at) >= RERENDER_QUIET;
+        if self.obscured_at.is_some_and(quiet) {
+            self.show_permission();
+        }
+    }
+    /// A resized pane reflows the render, so the request is rendered again.
+    fn resized(&mut self, cols: u16) {
+        self.render_cols = known_cols(cols);
+        if !self.permissions.is_empty() {
+            self.show_permission();
         }
     }
     fn permission_choice(&mut self, choice: char) -> io::Result<()> {
@@ -463,8 +520,10 @@ impl Driver {
             return Ok(());
         };
         let id = pending.request["id"].clone();
-        let answered = json!({"status":"sent","source":source,"request_id":id,
-            "tool_call_id":pending.record["tool_call_id"],"digest":pending.record["digest"],
+        // The journal keeps only the bounded ids that the record carries.
+        let record = &pending.record;
+        let answered = json!({"status":"sent","source":source,"request_id":record["request_id"],
+            "tool_call_id":record["tool_call_id"],"digest":record["digest"],
             "outcome":outcome,"at":now()});
         self.acp
             .write(json!({"jsonrpc":"2.0","id":id,"result":{"outcome":outcome}}))?;
@@ -482,11 +541,11 @@ impl Driver {
     /// Handles a pasted identity answer. Anything but the exact front request
     /// of the active turn is refused visibly and recorded; DSH receives nothing.
     fn permission_answer(&mut self, answer: Result<acp::Answer, &'static str>) -> io::Result<()> {
+        let turn = self.turn;
         let front = self.permissions.front().map(|pending| &pending.record);
-        let checked = match (&answer, self.turn) {
-            (Err(reason), _) => Err(*reason),
-            (Ok(_), None) => Err("no_active_turn"),
-            (Ok(answer), Some(_)) => acp::check_answer(front, answer).map(str::to_owned),
+        let checked = match &answer {
+            Err(reason) => Err(*reason),
+            Ok(answer) => acp::check_answer(front, turn, answer).map(str::to_owned),
         };
         match checked {
             Ok(option_id) => {
@@ -607,6 +666,7 @@ impl Driver {
                     }
                     _ => {}
                 },
+                Event::Resize(cols, _) => self.resized(cols),
                 _ => {}
             }
             io::stdout().flush()?;
@@ -774,6 +834,8 @@ pub(super) fn run(invocation: Invocation) -> io::Result<i32> {
     }
     let _terminal = RawTerminal::open()?;
     let mut driver = Driver::new(&options.binary)?;
+    let (cols, _) = terminal::size().unwrap_or_default();
+    driver.render_cols = known_cols(cols);
     let hello = driver.call(
         "initialize",
         json!({"protocolVersion":1,"clientCapabilities":{},
@@ -972,7 +1034,7 @@ mod tests {
     }
 
     fn record_for(session: &str, turn: Option<u64>, request: &Value) -> Value {
-        acp::pending_record(session, turn, request, None, 1.0)
+        acp::pending_record(session, turn, 1, request, None, 1.0)
     }
 
     #[test]
@@ -985,7 +1047,8 @@ mod tests {
         let summary = acp::known_tool_call(&calls, &json!("call_1")).unwrap();
         assert_eq!(summary["title"].as_str().map(str::len), Some(512));
         assert_eq!(summary["kind"], "execute");
-        assert_eq!(summary["input"], "git status");
+        // An argv array stays an array, so its word boundaries stay visible.
+        assert_eq!(summary["input"], r#"["git","status"]"#);
         assert_eq!(summary["input_truncated"], false);
 
         let huge = json!({"toolCallId":"call_2","rawInput":{"command":"x".repeat(9000)}});
@@ -1012,8 +1075,9 @@ mod tests {
         acp::remember_tool_call(&mut calls, &call);
         let request = permission_request("permission-7", "call_1");
         let known = acp::known_tool_call(&calls, &json!("call_1"));
-        let record = acp::pending_record("fixture", Some(7), &request, known, 1.0);
+        let record = acp::pending_record("fixture", Some(7), 1, &request, known, 1.0);
         assert_eq!(record["request_id"], "permission-7");
+        assert_eq!(record["nonce"], 1);
         assert_eq!(record["tool_call_id"], "call_1");
         assert_eq!(record["title"], "Commit the fix");
         assert_eq!(record["kind"], "execute");
@@ -1034,6 +1098,9 @@ mod tests {
         assert_eq!(digest.as_str().map(str::len), Some(64));
         let same = record_for("fixture", Some(7), &request);
         assert_eq!(digest, &same["digest"]);
+        // The same request asked again in the turn carries the next nonce.
+        let asked_again = acp::pending_record("fixture", Some(7), 2, &request, None, 1.0);
+        assert_ne!(digest, &asked_again["digest"]);
         let later_turn = record_for("fixture", Some(8), &request);
         assert_ne!(digest, &later_turn["digest"]);
         let other_session = record_for("other", Some(7), &request);
@@ -1056,16 +1123,16 @@ mod tests {
             .collect::<Vec<_>>()
             .join("\n");
         request["params"]["toolCall"]["rawInput"] = json!({"command": input});
-        let lines = acp::render_lines(&record_for("fixture", Some(7), &request));
+        let lines = acp::render_lines(&record_for("fixture", Some(7), &request), 120);
         assert_eq!(lines.len(), 11);
         assert_eq!(lines[0], "─".repeat(40));
         assert_eq!(lines[1], "Permission requested: Run  [31mgit");
         assert_eq!(lines[2], "  | line 1");
-        let tail = ["  | line 6", "  | …", "1. Allow once", "2. Reject"];
+        let tail = ["  | line 6", "  | …", "1 - Allow once", "2 - Reject"];
         assert_eq!(lines[7..], tail);
 
         request["params"]["toolCall"]["title"] = json!("t".repeat(600));
-        let lines = acp::render_lines(&record_for("fixture", Some(7), &request));
+        let lines = acp::render_lines(&record_for("fixture", Some(7), &request), 120);
         assert!(lines.iter().all(|line| line.len() <= 123));
     }
 
@@ -1085,15 +1152,16 @@ mod tests {
         let parsed = acp::parse_answer(&text).unwrap().unwrap();
         let digest = record["digest"].as_str().unwrap();
         assert_eq!(parsed, answer("call_1", digest, "deny"));
-        assert_eq!(acp::check_answer(Some(&record), &parsed), Ok("deny"));
+        let front = Some(&record);
+        assert_eq!(acp::check_answer(front, Some(7), &parsed), Ok("deny"));
         for (attempt, reason) in [
             (answer("call_2", digest, "deny"), "tool_call_mismatch"),
             (answer("call_1", &"0".repeat(64), "deny"), "digest_mismatch"),
             (answer("call_1", digest, "always"), "option_mismatch"),
         ] {
-            assert_eq!(acp::check_answer(Some(&record), &attempt), Err(reason));
+            assert_eq!(acp::check_answer(front, Some(7), &attempt), Err(reason));
         }
-        let empty = acp::check_answer(None, &parsed);
+        let empty = acp::check_answer(None, Some(7), &parsed);
         assert_eq!(empty, Err("no_pending_permission"));
     }
 
@@ -1233,6 +1301,150 @@ mod tests {
         assert_eq!(sent.len(), 1);
         assert_eq!(sent[0]["id"], "permission-7");
         assert_eq!(sent[0]["result"]["outcome"]["optionId"], "allow");
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_identity_for_a_queued_request_waits_until_it_is_in_front() {
+        let root = scratch("queued");
+        let mut driver = recorded_driver(&root);
+        driver.turn = Some(7);
+        // Same tool call, so only the request id and nonce tell them apart.
+        for id in ["permission-7", "permission-8"] {
+            driver.frame(permission_request(id, "call_1")).unwrap();
+        }
+        let queued = driver.permissions[1].record.clone();
+        let text = acp::answer_for_option(&queued, 0).unwrap();
+        let answer = acp::parse_answer(&text).unwrap();
+        driver.permission_answer(answer.clone()).unwrap();
+        assert_eq!(last_answer(&root)["reason"], "digest_mismatch");
+        assert_eq!(journal(&root)["pending_permission_count"], 2);
+
+        driver.permission_choice('2').unwrap();
+        driver.permission_answer(answer).unwrap();
+        assert_eq!(last_answer(&root)["status"], "sent");
+        assert_eq!(last_answer(&root)["request_id"], "permission-8");
+
+        drop(driver);
+        let sent = sent_frames(&root);
+        assert_eq!(sent.len(), 2);
+        assert_eq!(sent[0]["id"], "permission-7");
+        assert_eq!(sent[0]["result"]["outcome"]["optionId"], "deny");
+        assert_eq!(sent[1]["id"], "permission-8");
+        assert_eq!(sent[1]["result"]["outcome"]["optionId"], "allow");
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_request_that_arrived_outside_the_turn_is_never_answered_by_identity() {
+        let root = scratch("outside-turn");
+        let mut driver = recorded_driver(&root);
+        let request = permission_request("permission-1", "call_1");
+        driver.frame(request).unwrap();
+        let record = driver.permissions[0].record.clone();
+        assert!(record["turn_id"].is_null());
+        let text = acp::answer_for_option(&record, 0).unwrap();
+        let answer = acp::parse_answer(&text).unwrap();
+        driver.turn = Some(7);
+        driver.permission_answer(answer).unwrap();
+        assert_eq!(last_answer(&root)["reason"], "turn_mismatch");
+        assert_eq!(journal(&root)["pending_permission_count"], 1);
+
+        drop(driver);
+        assert!(sent_frames(&root).is_empty());
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_request_without_allow_once_offers_only_reject() {
+        let root = scratch("reject-only");
+        let mut driver = recorded_driver(&root);
+        driver.turn = Some(7);
+        let mut request = permission_request("permission-7", "call_1");
+        let reject = json!({"optionId":"deny","name":"Reject","kind":"reject_once"});
+        request["params"]["options"] = json!([reject]);
+        driver.frame(request).unwrap();
+        let record = journal(&root)["pending_permission"].clone();
+        assert_eq!(record["options"].as_array().map(Vec::len), Some(1));
+        let lines = acp::render_lines(&record, 120);
+        assert_eq!(lines.last().map(String::as_str), Some("2 - Reject"));
+        let refusal = acp::remote_refusal(&record, 100, 24);
+        assert_eq!(refusal, Some("incomplete_options"));
+
+        // As before, 1 does nothing without an allow_once option.
+        driver.permission_choice('1').unwrap();
+        assert_eq!(journal(&root)["pending_permission_count"], 1);
+        driver.permission_choice('2').unwrap();
+        assert_eq!(journal(&root)["pending_permission_count"], 0);
+
+        drop(driver);
+        let sent = sent_frames(&root);
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0]["result"]["outcome"]["optionId"], "deny");
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_oversized_request_id_is_never_published() {
+        let root = scratch("long-id");
+        let mut driver = recorded_driver(&root);
+        driver.turn = Some(7);
+        let long_id = "p".repeat(4096);
+        let request = permission_request(&long_id, "call_1");
+        driver.frame(request).unwrap();
+        let state = journal(&root);
+        assert_eq!(state["lifecycle"], "blocked");
+        assert_eq!(state["pending_permission_count"], 1);
+        assert!(state["pending_permission"].is_null());
+
+        // A person's digit still answers it, and the journal never holds the id.
+        driver.permission_choice('2').unwrap();
+        assert_eq!(last_answer(&root)["status"], "sent");
+        assert!(last_answer(&root)["request_id"].is_null());
+        let text = fs::read_to_string(root.join("journal.json")).unwrap();
+        assert!(!text.contains(&long_id));
+
+        drop(driver);
+        assert_eq!(sent_frames(&root)[0]["id"], json!(long_id));
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn output_after_the_render_is_followed_by_a_fresh_render() {
+        let root = scratch("obscured");
+        let mut driver = recorded_driver(&root);
+        driver.turn = Some(7);
+        let call = json!({"sessionUpdate":"tool_call","toolCallId":"call_2",
+            "title":"Permission requested: ls"});
+        let update = json!({"jsonrpc":"2.0","method":"session/update",
+            "params":{"sessionId":"fixture","update":call}});
+        driver.frame(update.clone()).unwrap();
+        assert!(driver.obscured_at.is_none());
+        let request = permission_request("permission-7", "call_1");
+        driver.frame(request).unwrap();
+        assert!(driver.obscured_at.is_none());
+
+        driver.frame(update).unwrap();
+        let at = driver.obscured_at.unwrap();
+        driver.rerender_if_quiet(at);
+        assert!(driver.obscured_at.is_some());
+        driver.rerender_if_quiet(at + RERENDER_QUIET);
+        assert!(driver.obscured_at.is_none());
+
+        // A resize renders again for the new width; 0 columns means unknown.
+        driver.obscured();
+        driver.resized(60);
+        assert_eq!(driver.render_cols, 60);
+        assert!(driver.obscured_at.is_none());
+        driver.resized(0);
+        assert_eq!(driver.render_cols, usize::MAX);
+
+        drop(driver);
         let _ = fs::remove_dir_all(root);
     }
 }

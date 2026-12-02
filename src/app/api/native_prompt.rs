@@ -202,11 +202,20 @@ fn confirm_trust_selection(
     send_prompt_key(runtime, seq, KeyCode::Enter)
 }
 
+/// A refusal that holds for as long as the DSH request is pending, so the
+/// request can only be answered in the pane.
+fn unanswerable(reason: &str) -> (&'static str, String) {
+    let message = format!("DSH permission request cannot be answered remotely: {reason}");
+    ("native_prompt_unsupported", message)
+}
+
 /// The pending ACP request a blocked DSH driver published for this native
-/// session, provided the pane shows exactly its keyed options.
+/// session, provided it can be answered remotely and the region after the last
+/// rule shows exactly its render, with nothing printed after it.
 fn published_permission(
     agent: &AgentInfo,
     conversation: bool,
+    runtime: &TerminalRuntime,
     screen: &str,
 ) -> Result<serde_json::Value, (&'static str, String)> {
     let Some(session) = agent.agent_session.as_ref().filter(|_| conversation) else {
@@ -215,16 +224,41 @@ fn published_permission(
     };
     let permission = match acp_permission::load_dsh_pending(&session.value) {
         Ok(permission) => permission,
+        Err(reason) if acp_permission::lasting_refusal(reason) => {
+            return Err(unanswerable(reason));
+        }
         Err(reason) => {
             let message = format!("no published DSH permission request: {reason}");
             return Err(("native_prompt_unavailable", message));
         }
     };
-    if numbered_options(screen) != Some(acp_permission::answer_choices(&permission)) {
-        let message = "the pane does not show the published DSH request; inspect again";
+    let Some((cols, rows)) = runtime.terminal_dimensions() else {
+        let message = "the pane size is unavailable";
+        return Err(("native_prompt_unavailable", message.into()));
+    };
+    let (cols, rows) = (usize::from(cols), usize::from(rows));
+    if let Some(reason) = acp_permission::remote_refusal(&permission, cols, rows) {
+        return Err(unanswerable(reason));
+    }
+    if !acp_permission::shows_record(screen, &permission, cols) {
+        let message = "the pane does not show exactly the published DSH request; inspect again";
         return Err(("native_prompt_changed", message.into()));
     }
     Ok(permission)
+}
+
+/// The token a caller echoes to apply an answer: the binding and the full
+/// detection screen, plus the published request for DSH.
+fn prompt_fingerprint(
+    binding: &serde_json::Value,
+    full_screen: &str,
+    permission: Option<&serde_json::Value>,
+) -> String {
+    let evidence = match permission {
+        Some(permission) => serde_json::json!([binding, full_screen, permission]),
+        None => serde_json::json!([binding, full_screen]),
+    };
+    format!("{:x}", Sha256::digest(evidence.to_string().as_bytes()))
 }
 
 /// One bracketed paste carries the request's identity and the chosen option
@@ -346,7 +380,7 @@ impl App {
         // DSH publishes its pending ACP request and is answered by identity,
         // never by a digit, so a menu read from the screen alone is not enough.
         let permission = if expected_agent == Agent::Dsh {
-            match published_permission(&agent, conversation, screen) {
+            match published_permission(&agent, conversation, runtime, screen) {
                 Ok(permission) => Some(permission),
                 Err((code, message)) => return encode_error(id, code, message),
             }
@@ -379,11 +413,7 @@ impl App {
             "state_change_seq": agent.state_change_seq
         });
         // A DSH fingerprint also binds the published request and its digest.
-        let evidence = match &permission {
-            Some(permission) => serde_json::json!([binding, full_screen, permission]),
-            None => serde_json::json!([binding, full_screen]),
-        };
-        let fingerprint = format!("{:x}", Sha256::digest(evidence.to_string().as_bytes()));
+        let fingerprint = prompt_fingerprint(&binding, &full_screen, permission.as_ref());
         let mut input_queued = false;
         if let Some(option) = &params.option {
             if params.expected_prompt.as_deref() != Some(fingerprint.as_str()) {
@@ -416,21 +446,22 @@ impl App {
             }
             input_queued = true;
         }
-        encode_success(
-            id,
-            ResponseResult::NativePrompt {
-                prompt: serde_json::json!({
-                    "binding": binding,
-                    "screen": screen,
-                    "screen_region": "after_last_horizontal_rule",
-                    "options": choices,
-                    "fingerprint": fingerprint,
-                    "startup": startup,
-                    "input_queued": input_queued,
-                    "acceptance": "unverified"
-                }),
-            },
-        )
+        let mut prompt = serde_json::json!({
+            "binding": binding,
+            "screen": screen,
+            "screen_region": "after_last_horizontal_rule",
+            "options": choices,
+            "fingerprint": fingerprint,
+            "startup": startup,
+            "input_queued": input_queued,
+            "acceptance": "unverified"
+        });
+        // A DSH preview carries the published request that the screen shows
+        // and the fingerprint binds, so the caller decides on that record.
+        if let Some(permission) = permission {
+            prompt["permission"] = permission;
+        }
+        encode_success(id, ResponseResult::NativePrompt { prompt })
     }
 }
 
@@ -523,19 +554,63 @@ mod tests {
         ];
         let request = serde_json::json!({"id":"permission-7","params":{"sessionId":DSH_SESSION,
             "toolCall":tool_call,"options":options}});
-        acp_permission::pending_record(DSH_SESSION, Some(turn_id), &request, None, 1.0)
+        let turn = Some(turn_id);
+        acp_permission::pending_record(DSH_SESSION, turn, 1, &request, None, 1.0)
+    }
+
+    /// What the driver prints for a request in a pane 100 columns wide.
+    fn dsh_render(record: &serde_json::Value) -> String {
+        let width = acp_permission::render_width(100);
+        let lines = acp_permission::render_lines(record, width);
+        format!("\r\n{}\r\n", lines.join("\r\n"))
     }
 
     /// Writes the launch record and a blocked journal, as the DSH driver does.
     fn publish_dsh_record(root: &Path, record: &serde_json::Value) {
+        let snapshot = serde_json::json!({"native_id":DSH_SESSION,"lifecycle":"blocked",
+            "pending_permission":record,"pending_permission_count":1});
+        publish_dsh_journal(root, &snapshot);
+    }
+
+    fn publish_dsh_journal(root: &Path, snapshot: &serde_json::Value) {
         let launch = acp_permission::dsh_launch_record(DSH_SESSION);
         std::fs::create_dir_all(launch.parent().unwrap()).unwrap();
         let journal = root.join("herdr-dsh.json");
         let launch_record = serde_json::json!({"session_id":DSH_SESSION,"journal":journal});
         std::fs::write(launch, launch_record.to_string()).unwrap();
-        let snapshot = serde_json::json!({"native_id":DSH_SESSION,"lifecycle":"blocked",
-            "pending_permission":record});
         std::fs::write(journal, snapshot.to_string()).unwrap();
+    }
+
+    /// Points the state directory at a scratch folder until dropped.
+    struct DshState {
+        root: std::path::PathBuf,
+        previous: Option<std::ffi::OsString>,
+        _lock: std::sync::MutexGuard<'static, ()>,
+    }
+
+    impl DshState {
+        fn new(name: &str) -> Self {
+            let lock = crate::config::test_config_env_lock().lock().unwrap();
+            let name = format!("herdr-dsh-{name}-{}", std::process::id());
+            let root = std::env::temp_dir().join(name);
+            let previous = std::env::var_os("XDG_STATE_HOME");
+            std::env::set_var("XDG_STATE_HOME", &root);
+            Self {
+                root,
+                previous,
+                _lock: lock,
+            }
+        }
+    }
+
+    impl Drop for DshState {
+        fn drop(&mut self) {
+            match self.previous.take() {
+                Some(value) => std::env::set_var("XDG_STATE_HOME", value),
+                None => std::env::remove_var("XDG_STATE_HOME"),
+            }
+            let _ = std::fs::remove_dir_all(&self.root);
+        }
     }
 
     fn dsh_fixture(screen: &str) -> (App, AgentPromptAnswerParams, mpsc::Receiver<Bytes>) {
@@ -573,48 +648,52 @@ mod tests {
         (app, read, input)
     }
 
+    /// `numbered_options` is unchanged since before DSH published its
+    /// requests, so it is the reader an older server applies to this render.
     #[test]
-    fn dsh_render_reads_back_as_exactly_the_published_options() {
+    fn an_older_server_never_reads_the_dsh_render_as_a_menu() {
         let record = dsh_record(7);
-        let rendered = acp_permission::render_lines(&record).join("\n");
-        let screen = format!("[tool] Commit the fix\n{rendered}\n");
+        let screen = format!("[tool] Commit the fix{}", dsh_render(&record));
+        let screen = screen.replace("\r\n", "\n");
         let region = after_last_horizontal_rule(&screen);
         let heading = "Permission requested: Commit the fix (execute)\n";
         assert!(region.starts_with(heading));
+        assert!(acp_permission::shows_record(region, &record, 100));
+        assert_eq!(numbered_options(region), None);
+        // The render a digit menu needs differs only in its separator.
+        let digit_menu = region.replace("1 - ", "1. ").replace("2 - ", "2. ");
         assert_eq!(
-            numbered_options(region),
+            numbered_options(&digit_menu),
             Some(acp_permission::answer_choices(&record))
         );
     }
 
     #[tokio::test]
     async fn dsh_permission_answer_pastes_only_the_published_identity() {
-        let _guard = crate::config::test_config_env_lock().lock().unwrap();
-        let name = format!("herdr-dsh-answer-{}", std::process::id());
-        let root = std::env::temp_dir().join(name);
-        let previous = std::env::var_os("XDG_STATE_HOME");
-        std::env::set_var("XDG_STATE_HOME", &root);
+        let state = DshState::new("answer");
+        let root = &state.root;
         let record = dsh_record(7);
-        let rendered = acp_permission::render_lines(&record).join("\r\n");
-        let screen = format!("\x1b[?2004h[tool] Commit the fix\r\n{rendered}\r\n");
+        let screen = format!("\x1b[?2004h[tool] Commit the fix{}", dsh_render(&record));
         let (mut app, read, mut input) = dsh_fixture(&screen);
         let pane_id = app.state.workspaces[0].tabs[0].root_pane;
 
-        // A numbered menu on screen is never enough without a published request.
+        // A render on screen is never enough without a published request.
         let value = request(&mut app, read.clone());
         assert_eq!(value["error"]["code"], "native_prompt_unavailable");
         let mut renamed = record.clone();
         renamed["options"][1]["name"] = serde_json::json!("Deny");
-        publish_dsh_record(&root, &renamed);
+        publish_dsh_record(root, &renamed);
         let value = request(&mut app, read.clone());
         assert_eq!(value["error"]["code"], "native_prompt_changed");
 
-        publish_dsh_record(&root, &record);
+        publish_dsh_record(root, &record);
         let value = request(&mut app, read.clone());
         let prompt = &value["result"]["prompt"];
         let allow = serde_json::json!({"key": "1", "label": "Allow once"});
         let reject = serde_json::json!({"key": "2", "label": "Reject"});
         assert_eq!(prompt["options"], serde_json::json!([allow, reject]));
+        // The preview carries the record that the screen and fingerprint bind.
+        assert_eq!(prompt["permission"], record);
         let answer = AgentPromptAnswerParams {
             option: Some("1".into()),
             expected_prompt: Some(prompt["fingerprint"].as_str().unwrap().into()),
@@ -622,12 +701,12 @@ mod tests {
         };
 
         // A later request with the same screen has another digest.
-        publish_dsh_record(&root, &dsh_record(8));
+        publish_dsh_record(root, &dsh_record(8));
         let value = request(&mut app, answer.clone());
         assert_eq!(value["error"]["code"], "native_prompt_changed");
         assert!(input.try_recv().is_err());
 
-        publish_dsh_record(&root, &record);
+        publish_dsh_record(root, &record);
         let runtime = app.lookup_runtime_sender(0, pane_id).unwrap();
         runtime.test_process_pty_bytes(b"\x1b[?2004l");
         let value = request(&mut app, answer.clone());
@@ -642,12 +721,97 @@ mod tests {
         let expected = format!("\x1b[200~{identity}\x1b[201~");
         assert_eq!(input.try_recv().unwrap(), Bytes::from(expected));
         assert!(input.try_recv().is_err());
+    }
 
-        match previous {
-            Some(value) => std::env::set_var("XDG_STATE_HOME", value),
-            None => std::env::remove_var("XDG_STATE_HOME"),
+    #[tokio::test]
+    async fn dsh_output_after_the_render_makes_the_request_ineligible_until_rendered_again() {
+        let state = DshState::new("obscured");
+        let record = dsh_record(7);
+        let screen = format!("\x1b[?2004h[tool] Commit the fix{}", dsh_render(&record));
+        let (mut app, read, mut input) = dsh_fixture(&screen);
+        let pane_id = app.state.workspaces[0].tabs[0].root_pane;
+        publish_dsh_record(&state.root, &record);
+        let value = request(&mut app, read.clone());
+        let fingerprint = value["result"]["prompt"]["fingerprint"].as_str().unwrap();
+        let answer = AgentPromptAnswerParams {
+            option: Some("1".into()),
+            expected_prompt: Some(fingerprint.into()),
+            ..read.clone()
+        };
+
+        // Output after the render shows a different command with the same
+        // options, first under the real request and then after its own rule.
+        let mut decoy = record.clone();
+        decoy["title"] = serde_json::json!("List files");
+        decoy["input"] = serde_json::json!("ls");
+        let decoy_render = dsh_render(&decoy);
+        let (_, decoy_lines) = decoy_render.split_once('─').unwrap();
+        let (_, decoy_lines) = decoy_lines.split_once("\r\n").unwrap();
+        for output in [decoy_lines, decoy_render.as_str()] {
+            let runtime = app.lookup_runtime_sender(0, pane_id).unwrap();
+            runtime.test_process_pty_bytes(output.as_bytes());
+            let screen = runtime.detection_text();
+            assert!(screen.contains("List files (execute)"));
+            for params in [read.clone(), answer.clone()] {
+                let value = request(&mut app, params);
+                assert_eq!(value["error"]["code"], "native_prompt_changed");
+            }
+            assert!(input.try_recv().is_err());
         }
-        let _ = std::fs::remove_dir_all(root);
+
+        // Once the driver renders the request again, a fresh preview applies.
+        let render = dsh_render(&record);
+        let runtime = app.lookup_runtime_sender(0, pane_id).unwrap();
+        runtime.test_process_pty_bytes(render.as_bytes());
+        let value = request(&mut app, read.clone());
+        let fingerprint = value["result"]["prompt"]["fingerprint"].as_str().unwrap();
+        let answer = AgentPromptAnswerParams {
+            option: Some("2".into()),
+            expected_prompt: Some(fingerprint.into()),
+            ..read
+        };
+        let value = request(&mut app, answer);
+        assert_eq!(value["result"]["prompt"]["input_queued"], true);
+        let identity = acp_permission::answer_for_option(&record, 1).unwrap();
+        let expected = format!("\x1b[200~{identity}\x1b[201~");
+        assert_eq!(input.try_recv().unwrap(), Bytes::from(expected));
+    }
+
+    #[tokio::test]
+    async fn dsh_requests_that_can_never_be_answered_remotely_say_so() {
+        let state = DshState::new("unanswerable");
+        let record = dsh_record(7);
+        let screen = format!("\x1b[?2004h[tool] Commit the fix{}", dsh_render(&record));
+        let (mut app, read, mut input) = dsh_fixture(&screen);
+        let unsupported = |app: &mut App, reason: &str| {
+            let value = request(app, read.clone());
+            assert_eq!(value["error"]["code"], "native_prompt_unsupported");
+            let message = value["error"]["message"].as_str().unwrap();
+            assert!(message.ends_with(reason), "{message}");
+        };
+
+        // A driver from an earlier build publishes nothing and keeps its
+        // one-line render, which no server reads as a menu.
+        let earlier = serde_json::json!({"native_id":DSH_SESSION,"lifecycle":"blocked"});
+        publish_dsh_journal(&state.root, &earlier);
+        unsupported(&mut app, "driver_unsupported");
+        assert_eq!(numbered_options("1 Allow once   2 Reject"), None);
+
+        let unpublished = serde_json::json!({"native_id":DSH_SESSION,"lifecycle":"blocked",
+            "pending_permission":null,"pending_permission_count":1});
+        publish_dsh_journal(&state.root, &unpublished);
+        unsupported(&mut app, "unpublished_permission");
+
+        let mut reject_only = record.clone();
+        reject_only["options"] = serde_json::json!([record["options"][1]]);
+        publish_dsh_record(&state.root, &reject_only);
+        unsupported(&mut app, "incomplete_options");
+
+        let mut outside_turn = record.clone();
+        outside_turn["turn_id"] = serde_json::Value::Null;
+        publish_dsh_record(&state.root, &outside_turn);
+        unsupported(&mut app, "outside_turn");
+        assert!(input.try_recv().is_err());
     }
 
     #[tokio::test]
@@ -986,5 +1150,33 @@ mod tests {
         let region = after_last_horizontal_rule(&transcript_and_dialog);
         assert_eq!(region, "Choose?\n1. A\n2. B");
         assert!(numbered_options(region).is_some());
+    }
+
+    /// Other agents' fingerprints are SHA-256 of `[binding, full_screen]`,
+    /// byte for byte as before DSH requests were published.
+    #[test]
+    fn non_dsh_fingerprints_keep_their_frozen_preimage() {
+        let binding = serde_json::json!({"pane_id": "w1:p1"});
+        let screen = "Choose?\n1. First\n2. Second\n";
+        assert_eq!(
+            prompt_fingerprint(&binding, screen, None),
+            "611c83b17256e8a8612e35793c9a4511b571ae29317a94283e037c2a2f67ea17"
+        );
+    }
+
+    #[tokio::test]
+    async fn claude_and_codex_fingerprints_cover_only_the_binding_and_screen() {
+        for (agent, screen) in [(Agent::Claude, CLAUDE_TRUST), (Agent::Codex, CODEX_TRUST)] {
+            let (mut app, read, _input) = startup_fixture(agent, screen);
+            let pane_id = app.state.workspaces[0].tabs[0].root_pane;
+            let value = request(&mut app, read);
+            let prompt = &value["result"]["prompt"];
+            let runtime = app.lookup_runtime_sender(0, pane_id).unwrap();
+            let full_screen = runtime.detection_text();
+            let evidence = serde_json::json!([prompt["binding"], full_screen]);
+            let expected = format!("{:x}", Sha256::digest(evidence.to_string().as_bytes()));
+            assert_eq!(prompt["fingerprint"], expected);
+            assert!(prompt.get("permission").is_none());
+        }
     }
 }
