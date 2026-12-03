@@ -75,6 +75,7 @@ fn default_capabilities() -> Option<ServerCapabilities> {
         surface_interest: true,
         health_check: true,
         ssh_agent_registration: false,
+        terminal_targets: true,
     })
 }
 
@@ -1388,16 +1389,7 @@ mod tests {
                 method: Method::Ping(crate::api::schema::PingParams::default()),
             },
             &tx,
-            Some(ServerCapabilities {
-                live_handoff: true,
-                detached_server_daemon: true,
-                endpoint_protocol_generation: Some(
-                    crate::protocol::endpoint::ENDPOINT_PROTOCOL_GENERATION,
-                ),
-                surface_interest: true,
-                health_check: true,
-                ssh_agent_registration: false,
-            }),
+            default_capabilities(),
             None,
             None,
             None,
@@ -1405,7 +1397,14 @@ mod tests {
 
         let parsed: SuccessResponse = serde_json::from_str(&response).unwrap();
         assert_eq!(parsed.id, "req_1");
-        assert!(matches!(parsed.result, ResponseResult::Pong { .. }));
+        let ResponseResult::Pong {
+            capabilities: Some(capabilities),
+            ..
+        } = parsed.result
+        else {
+            panic!("expected pong with server capabilities");
+        };
+        assert!(capabilities.terminal_targets);
     }
 
     #[test]

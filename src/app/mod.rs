@@ -2553,7 +2553,7 @@ mod tests {
     }
 
     #[test]
-    fn terminal_and_agent_targets_treat_terminal_ids_differently() {
+    fn terminal_id_is_an_agent_target_only_when_it_hosts_an_agent() {
         let mut app = test_app();
         let workspace = Workspace::test_new("terminal-target-id");
         let pane = workspace.tabs[0].root_pane;
@@ -2570,6 +2570,17 @@ mod tests {
             app.resolve_agent_target(&resolved.terminal_id),
             Err(crate::app::terminal_targets::TerminalTargetError::NotFound { .. })
         ));
+
+        app.state.ensure_test_terminals();
+        app.state
+            .terminals
+            .get_mut(terminal_id.as_str())
+            .unwrap()
+            .set_detected_state(
+                Some(crate::detect::Agent::Pi),
+                crate::detect::AgentState::Idle,
+            );
+        assert_eq!(app.resolve_agent_target(&terminal_id).unwrap(), resolved);
     }
 
     #[test]
@@ -2649,7 +2660,7 @@ mod tests {
     }
 
     #[test]
-    fn agent_target_treats_legacy_pane_syntax_as_a_name() {
+    fn agent_target_accepts_names_that_resemble_ids() {
         let mut app = test_app();
         let workspace = Workspace::test_new("agent-target-name");
         let pane = workspace.tabs[0].root_pane;
@@ -2661,12 +2672,16 @@ mod tests {
             Some(crate::detect::Agent::Pi),
             crate::detect::AgentState::Idle,
         );
-        terminal.set_agent_name("p_1".into());
-
-        let resolved = app.resolve_agent_target("p_1").unwrap();
-
-        assert_eq!(resolved.pane_id, pane);
-        assert_eq!(resolved.terminal_id, terminal_id.to_string());
+        for name in ["p_1", "term_reviewer"] {
+            app.state
+                .terminals
+                .get_mut(&terminal_id)
+                .unwrap()
+                .set_agent_name(name.into());
+            let resolved = app.resolve_agent_target(name).unwrap();
+            assert_eq!(resolved.pane_id, pane);
+            assert_eq!(resolved.terminal_id, terminal_id.to_string());
+        }
     }
 
     #[test]

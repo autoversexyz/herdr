@@ -10766,6 +10766,11 @@
               "default": false,
               "description": "Whether this server supports explicit client-shell surface interest.",
               "type": "boolean"
+            },
+            "terminal_targets": {
+              "default": false,
+              "description": "Whether this server accepts live terminal IDs as pane targets.",
+              "type": "boolean"
             }
           },
           "required": [

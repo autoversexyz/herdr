@@ -60,7 +60,7 @@ fn write_delayed_shell_and_fake_pi(
 }
 
 #[test]
-fn agent_start_waits_for_a_new_pane_shell_to_finish_initializing() {
+fn agent_start_by_terminal_id_waits_for_a_new_shell_to_finish_initializing() {
     let base = unique_test_dir();
     let config_home = base.join("config");
     let runtime_dir = base.join("runtime");
@@ -110,7 +110,7 @@ fn agent_start_waits_for_a_new_pane_shell_to_finish_initializing() {
             "--kind",
             "pi",
             "--pane",
-            pane_id,
+            terminal_id,
             "--timeout",
             "8000",
             "--",

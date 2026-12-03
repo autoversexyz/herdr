@@ -33,6 +33,8 @@ Schema document for tools, and `--output PATH` writes that document to a file.
 The schema covers raw requests, success responses, error responses, emitted
 events, and subscription events.
 
+`herdr status server --json` reports `capabilities.terminal_targets: true` when the running server supports terminal IDs as targets. Pass the live `terminal_id` in `pane_id` for `pane.close`, `pane.send_keys`, or `agent.start`, or in `target` for `agent.prompt` or `agent.rename`. Targets in terminal ID format (`term_` followed by lowercase hexadecimal digits) resolve only by terminal ID. The method returns its existing not-found error if the terminal is no longer attached to a pane.
+
 ## What you can control
 
 The socket API can:

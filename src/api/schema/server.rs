@@ -55,4 +55,7 @@ pub struct ServerCapabilities {
     /// Supports connection-scoped `server.ssh_agent.register` on the local JSON API.
     #[serde(default)]
     pub ssh_agent_registration: bool,
+    /// Whether this server accepts live terminal IDs as pane targets.
+    #[serde(default)]
+    pub terminal_targets: bool,
 }

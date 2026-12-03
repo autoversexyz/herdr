@@ -13,13 +13,24 @@ pub struct TerminalId(String);
 static NEXT_TERMINAL_ID: AtomicU64 = AtomicU64::new(1);
 
 impl TerminalId {
+    const PREFIX: &str = "term_";
+
     pub fn alloc() -> Self {
         let micros = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|duration| duration.as_micros())
             .unwrap_or(0);
         let counter = NEXT_TERMINAL_ID.fetch_add(1, Ordering::Relaxed);
-        Self(format!("term_{micros:x}{counter:x}"))
+        Self(format!("{}{micros:x}{counter:x}", Self::PREFIX))
+    }
+
+    pub(crate) fn matches_format(target: &str) -> bool {
+        target.strip_prefix(Self::PREFIX).is_some_and(|suffix| {
+            !suffix.is_empty()
+                && suffix
+                    .bytes()
+                    .all(|byte| byte.is_ascii_digit() || matches!(byte, b'a'..=b'f'))
+        })
     }
 
     pub(crate) fn as_str(&self) -> &str {

@@ -1,4 +1,5 @@
 use super::App;
+use crate::terminal::TerminalId;
 
 impl App {
     pub(crate) fn find_pane(
@@ -105,6 +106,11 @@ impl App {
     }
 
     pub(crate) fn parse_pane_id(&self, id: &str) -> Option<(usize, crate::layout::PaneId)> {
+        if TerminalId::matches_format(id) {
+            let target = self.resolve_terminal_target(id).ok()?;
+            return Some((target.ws_idx, target.pane_id));
+        }
+
         if let Some(alias) = self.state.public_pane_id_aliases.get(id).copied() {
             return self.find_pane(alias).map(|(ws_idx, _)| (ws_idx, alias));
         }
@@ -148,7 +154,9 @@ impl App {
         id: &str,
     ) -> Option<(usize, crate::layout::PaneId)> {
         let (ws_idx, pane_id) = self.parse_pane_id(id)?;
-        (self.public_pane_id(ws_idx, pane_id).as_deref() == Some(id)).then_some((ws_idx, pane_id))
+        (TerminalId::matches_format(id)
+            || self.public_pane_id(ws_idx, pane_id).as_deref() == Some(id))
+        .then_some((ws_idx, pane_id))
     }
 }
 

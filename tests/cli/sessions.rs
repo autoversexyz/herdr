@@ -476,6 +476,7 @@ fn status_commands_report_client_and_server_versions() {
     assert_eq!(server_json["status"], "running");
     assert_eq!(server_json["version"], env!("CARGO_PKG_VERSION"));
     assert_eq!(server_json["protocol"], 22);
+    assert_eq!(server_json["capabilities"]["terminal_targets"], true);
     assert_eq!(server_json["compatible"], true);
     assert_eq!(server_json["endpoint_compatible"], true);
 

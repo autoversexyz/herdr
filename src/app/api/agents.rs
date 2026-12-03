@@ -595,6 +595,144 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn terminal_targets_mutate_only_the_pane_holding_that_terminal() {
+        use crate::api::schema::{ErrorResponse, Method, Request};
+        use crate::terminal::{TerminalId, TerminalRuntime};
+        use serde_json::json;
+
+        let cases = [
+            ("pane.close", "pane_id", json!({}), "pane_not_found"),
+            (
+                "pane.send_keys",
+                "pane_id",
+                json!({"keys": ["x"]}),
+                "pane_not_found",
+            ),
+            (
+                "agent.prompt",
+                "target",
+                json!({"text": "hello"}),
+                "agent_not_found",
+            ),
+            (
+                "agent.rename",
+                "target",
+                json!({"name": "reviewer"}),
+                "agent_not_found",
+            ),
+            (
+                "agent.start",
+                "pane_id",
+                json!({"name": "reviewer", "kind": "claude"}),
+                "agent_pane_not_found",
+            ),
+        ];
+        for (method, target_field, params, not_found) in cases {
+            let run = |app: &mut App, target: &str| {
+                let mut params = params.clone();
+                params[target_field] = json!(target);
+                let request: Request = serde_json::from_value(json!({
+                    "id": "target",
+                    "method": method,
+                    "params": params,
+                }))
+                .unwrap();
+                match request.method {
+                    Method::AgentPrompt(params) => run_deferred_agent_prompt(app, "target", params),
+                    _ => app.handle_api_request(request),
+                }
+            };
+
+            // Both the terminal-ID and pane-ID controls can close the pane, so
+            // each starts with a fresh fixture.
+            for replaced in [false, true] {
+                let mut app = app_with_agent();
+                let ws = &mut app.state.workspaces[0];
+                let root = ws.tabs[0].root_pane;
+                let pane = ws.test_split(ratatui::layout::Direction::Horizontal);
+                let original = ws.terminal_id(pane).unwrap().to_string();
+                let pane_id = app.public_pane_id(0, pane).unwrap();
+                app.state.ensure_test_terminals();
+                if replaced {
+                    // Keep the old terminal record and plant a colliding alias.
+                    // Only the pane's current attachment may resolve the ID.
+                    let pane_state = app.state.workspaces[0].tabs[0]
+                        .panes
+                        .get_mut(&pane)
+                        .unwrap();
+                    pane_state.attached_terminal_id = TerminalId::alloc();
+                    app.state
+                        .public_pane_id_aliases
+                        .insert(original.clone(), pane);
+                    app.state.ensure_test_terminals();
+                }
+                let terminal_id = app.state.workspaces[0].terminal_id(pane).unwrap().clone();
+                let terminal = app.state.terminals.get_mut(&terminal_id).unwrap();
+                if matches!(method, "agent.prompt" | "agent.rename") {
+                    terminal.set_detected_state(Some(Agent::Claude), AgentState::Idle);
+                    if replaced {
+                        terminal.set_agent_name(original.clone());
+                    }
+                }
+                let original_name = terminal.agent_name.clone();
+                let (runtime, mut input) = TerminalRuntime::test_with_channel(80, 24);
+                app.terminal_runtimes.insert(terminal_id.clone(), runtime);
+
+                if replaced {
+                    let response = run(&mut app, &original);
+                    let error: ErrorResponse = serde_json::from_str(&response).unwrap();
+                    assert_eq!(error.error.code, not_found, "{method}");
+                    assert_eq!(
+                        input.try_recv(),
+                        Err(tokio::sync::mpsc::error::TryRecvError::Empty),
+                        "{method} changed the replacement's input channel"
+                    );
+                    assert_eq!(
+                        app.state.workspaces[0].terminal_id(pane),
+                        Some(&terminal_id)
+                    );
+                    let terminal = &app.state.terminals[&terminal_id];
+                    assert_eq!(terminal.agent_name, original_name);
+                    assert!(terminal.managed_agent_kind().is_none());
+                }
+
+                let response = run(&mut app, if replaced { &pane_id } else { &original });
+                let success: SuccessResponse = serde_json::from_str(&response)
+                    .unwrap_or_else(|_| panic!("{method} did not act on the target: {response}"));
+                match success.result {
+                    ResponseResult::Ok {} if method == "pane.close" => {
+                        assert!(app.state.workspaces[0].pane_state(pane).is_none());
+                    }
+                    ResponseResult::Ok {} if method == "pane.send_keys" => {
+                        assert_eq!(input.try_recv().unwrap(), Bytes::from_static(b"x"));
+                    }
+                    ResponseResult::AgentPrompted { agent } => {
+                        assert_eq!(agent.terminal_id, terminal_id.as_str());
+                        assert_eq!(input.try_recv().unwrap(), Bytes::from_static(b"hello"));
+                        assert_eq!(input.try_recv().unwrap(), Bytes::from_static(b"\r"));
+                    }
+                    ResponseResult::AgentInfo { agent } => {
+                        assert_eq!(agent.terminal_id, terminal_id.as_str());
+                        assert_eq!(agent.name.as_deref(), Some("reviewer"));
+                    }
+                    ResponseResult::AgentStarted { agent, argv } => {
+                        assert_eq!(agent.terminal_id, terminal_id.as_str());
+                        assert!(agent.launch_pending);
+                        let command =
+                            crate::platform::interactive_shell_command(&argv, "sh").unwrap();
+                        assert_eq!(
+                            input.try_recv().unwrap(),
+                            Bytes::from(format!("{command}\r"))
+                        );
+                    }
+                    result => panic!("unexpected {method} result: {result:?}"),
+                }
+                assert!(app.state.workspaces[0].pane_state(root).is_some());
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn queue_prompt_guards_binding_and_reuses_noninterrupting_submission() {
         use crate::api::schema::{ErrorResponse, Method, Request};
 

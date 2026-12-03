@@ -1,4 +1,5 @@
 use super::{api_helpers::pane_agent_status, App};
+use crate::terminal::TerminalId;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct TerminalTarget {
@@ -42,6 +43,13 @@ impl App {
         if let Some(resolved) = self.single_terminal_match(target, terminal_matches)? {
             return Ok(resolved);
         }
+        // A terminal ID must resolve by attachment. The pane parser also routes
+        // this namespace here, so only other targets can use the fallback below.
+        if TerminalId::matches_format(target) {
+            return Err(TerminalTargetError::NotFound {
+                target: target.to_string(),
+            });
+        }
 
         if let Some((ws_idx, pane_id)) = self.parse_current_public_pane_id(target) {
             if let Some(resolved) = self.terminal_target_for_pane(ws_idx, pane_id) {
@@ -82,6 +90,11 @@ impl App {
             {
                 return Ok(resolved);
             }
+        }
+        if TerminalId::matches_format(target) {
+            return Err(TerminalTargetError::NotFound {
+                target: target.to_string(),
+            });
         }
 
         let name_matches: Vec<_> = self
