@@ -104,7 +104,7 @@ impl App {
                 );
             }
             match self.pane_selection_text(selection) {
-                Ok(text) => Some(text),
+                Ok((_, _, text)) => Some(text),
                 Err((code, message)) => {
                     return crate::app::api::responses::encode_error(id, code, message);
                 }

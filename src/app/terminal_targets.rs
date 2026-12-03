@@ -1,5 +1,5 @@
 use super::{api_helpers::pane_agent_status, App};
-use crate::terminal::TerminalId;
+use crate::{layout::PaneId, terminal::TerminalId};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct TerminalTarget {
@@ -31,30 +31,39 @@ pub(crate) enum TerminalTargetError {
 }
 
 impl App {
+    pub(crate) fn pane_holding_terminal(&self, id: &str) -> Option<(usize, PaneId)> {
+        self.state
+            .workspaces
+            .iter()
+            .enumerate()
+            .find_map(|(ws_idx, ws)| {
+                ws.tabs.iter().find_map(|tab| {
+                    tab.panes.iter().find_map(|(&pane_id, pane)| {
+                        (pane.attached_terminal_id.as_str() == id).then_some((ws_idx, pane_id))
+                    })
+                })
+            })
+    }
+
     pub(crate) fn resolve_terminal_target(
         &self,
         target: &str,
     ) -> Result<TerminalTarget, TerminalTargetError> {
-        let terminal_matches: Vec<_> = self
-            .terminal_targets()
-            .into_iter()
-            .filter(|candidate| candidate.terminal_id == target)
-            .collect();
-        if let Some(resolved) = self.single_terminal_match(target, terminal_matches)? {
-            return Ok(resolved);
-        }
-        // A terminal ID must resolve by attachment. The pane parser also routes
-        // this namespace here, so only other targets can use the fallback below.
-        if TerminalId::matches_format(target) {
-            return Err(TerminalTargetError::NotFound {
-                target: target.to_string(),
-            });
-        }
-
-        if let Some((ws_idx, pane_id)) = self.parse_current_public_pane_id(target) {
+        let is_terminal_id = TerminalId::matches_format(target);
+        let pane = if is_terminal_id {
+            self.pane_holding_terminal(target)
+        } else {
+            self.parse_current_public_pane_id(target)
+        };
+        if let Some((ws_idx, pane_id)) = pane {
             if let Some(resolved) = self.terminal_target_for_pane(ws_idx, pane_id) {
                 return Ok(resolved);
             }
+        }
+        if is_terminal_id {
+            return Err(TerminalTargetError::NotFound {
+                target: target.to_string(),
+            });
         }
 
         let agent_matches: Vec<_> = self
@@ -83,7 +92,13 @@ impl App {
         &self,
         target: &str,
     ) -> Result<TerminalTarget, TerminalTargetError> {
-        if let Some((ws_idx, pane_id)) = self.parse_current_public_pane_id(target) {
+        let is_terminal_id = TerminalId::matches_format(target);
+        let pane = if is_terminal_id {
+            self.pane_holding_terminal(target)
+        } else {
+            self.parse_current_public_pane_id(target)
+        };
+        if let Some((ws_idx, pane_id)) = pane {
             if let Some(resolved) = self
                 .terminal_target_for_pane(ws_idx, pane_id)
                 .filter(|resolved| self.target_is_agent(resolved))
@@ -91,7 +106,7 @@ impl App {
                 return Ok(resolved);
             }
         }
-        if TerminalId::matches_format(target) {
+        if is_terminal_id {
             return Err(TerminalTargetError::NotFound {
                 target: target.to_string(),
             });

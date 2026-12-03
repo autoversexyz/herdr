@@ -29,6 +29,8 @@ herdr api schema --output herdr-api.schema.json
 
 通常の `herdr api schema` は短い概要を表示します。`--json` はツール向けの完全な JSON Schema を表示し、`--output PATH` はそのドキュメントをファイルに書き込みます。スキーマには、生のリクエスト、成功レスポンス、エラーレスポンス、発行イベント、購読イベントが含まれます。
 
+稼働中のサーバーがターミナル ID をターゲットとして受け付ける場合、`herdr status server --json` は `capabilities.terminal_targets: true` を報告します。`pane.close`、`pane.send_keys`、`agent.start` では `pane_id` に、`agent.prompt`、`agent.rename` では `target` に、稼働中の `terminal_id` を指定します。ターミナル ID 形式（`term_` に続く小文字の 16 進数字）のターゲットは、ターミナル ID としてのみ解決されます。そのターミナルがペインに関連付けられていない場合、各メソッドは既存の未検出エラーを返します。
+
 ## 制御できるもの
 
 ソケット API では次のことができます:

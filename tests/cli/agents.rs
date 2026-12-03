@@ -60,7 +60,16 @@ fn write_delayed_shell_and_fake_pi(
 }
 
 #[test]
+fn agent_start_by_pane_id_waits_for_a_new_shell_to_finish_initializing() {
+    assert_agent_start_waits_for_a_new_shell("pane_id");
+}
+
+#[test]
 fn agent_start_by_terminal_id_waits_for_a_new_shell_to_finish_initializing() {
+    assert_agent_start_waits_for_a_new_shell("terminal_id");
+}
+
+fn assert_agent_start_waits_for_a_new_shell(target_field: &str) {
     let base = unique_test_dir();
     let config_home = base.join("config");
     let runtime_dir = base.join("runtime");
@@ -99,6 +108,9 @@ fn agent_start_by_terminal_id_waits_for_a_new_shell_to_finish_initializing() {
     let terminal_id = created["result"]["root_pane"]["terminal_id"]
         .as_str()
         .unwrap();
+    let target = created["result"]["root_pane"][target_field]
+        .as_str()
+        .unwrap();
     assert!(!created["result"]["root_pane"]["focused"].as_bool().unwrap());
 
     let started = run_cli_json(
@@ -106,11 +118,11 @@ fn agent_start_by_terminal_id_waits_for_a_new_shell_to_finish_initializing() {
         &[
             "agent",
             "start",
-            "worker",
+            "term_reviewer",
             "--kind",
             "pi",
             "--pane",
-            terminal_id,
+            target,
             "--timeout",
             "8000",
             "--",
@@ -122,6 +134,7 @@ fn agent_start_by_terminal_id_waits_for_a_new_shell_to_finish_initializing() {
 
     assert_eq!(started["result"]["agent"]["terminal_id"], terminal_id);
     assert_eq!(started["result"]["agent"]["pane_id"], pane_id);
+    assert_eq!(started["result"]["agent"]["name"], "term_reviewer");
     assert_eq!(started["result"]["agent"]["interactive_ready"], true);
     assert_eq!(
         fs::read_to_string(&invocations).unwrap(),
@@ -136,6 +149,49 @@ fn agent_start_by_terminal_id_waits_for_a_new_shell_to_finish_initializing() {
             .unwrap()["focused"],
         true
     );
+
+    cleanup_spawned_herdr(herdr, base);
+}
+
+#[test]
+fn agent_start_rejects_a_stale_terminal_id() {
+    let base = unique_test_dir();
+    let config_home = base.join("config");
+    let runtime_dir = base.join("runtime");
+    let socket_path = runtime_dir.join("herdr.sock");
+    let herdr = spawn_herdr(&config_home, &runtime_dir, &socket_path);
+    wait_for_socket(&socket_path, Duration::from_secs(5));
+    let created = run_cli_json(
+        &socket_path,
+        &["workspace", "create", "--cwd", base.to_str().unwrap()],
+    );
+    let root = created["result"]["root_pane"]["pane_id"].as_str().unwrap();
+    let split = run_cli_json(
+        &socket_path,
+        &["pane", "split", root, "--direction", "right"],
+    );
+    let pane = &split["result"]["pane"];
+    let terminal_id = pane["terminal_id"].as_str().unwrap();
+    run_cli_json(
+        &socket_path,
+        &["pane", "close", pane["pane_id"].as_str().unwrap()],
+    );
+
+    let started = run_cli(
+        &socket_path,
+        &[
+            "agent",
+            "start",
+            "worker",
+            "--kind",
+            "pi",
+            "--pane",
+            terminal_id,
+        ],
+    );
+    assert_eq!(started.status.code(), Some(1));
+    let error: serde_json::Value = serde_json::from_slice(&started.stderr).unwrap();
+    assert_eq!(error["error"]["code"], "agent_pane_not_found");
 
     cleanup_spawned_herdr(herdr, base);
 }
@@ -793,7 +849,7 @@ fn agent_start_and_rename_reject_invalid_names() {
         .as_str()
         .unwrap()
         .to_string();
-    let expected_message = "agent name must start with a lowercase letter and contain only lowercase letters, digits, '-' or '_' (1-32 characters)";
+    let expected_message = "agent name must start with a lowercase letter and contain only lowercase letters, digits, '-' or '_' (1-32 characters). Names matching term_[0-9a-f]+ are reserved for terminal IDs";
 
     let started = run_cli(
         &socket_path,

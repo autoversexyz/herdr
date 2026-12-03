@@ -56,6 +56,15 @@ mod tests {
     use std::collections::HashMap;
 
     #[test]
+    fn terminal_id_format_requires_a_nonempty_lowercase_hex_suffix() {
+        assert!(TerminalId::matches_format("term_0"));
+        assert!(TerminalId::matches_format("term_cafe"));
+        for id in ["term_", "term_AB", "term_1g"] {
+            assert!(!TerminalId::matches_format(id), "{id}");
+        }
+    }
+
+    #[test]
     fn terminal_ids_support_borrowed_lookup_without_changing_identity() {
         let id = TerminalId::alloc();
         let serialized = serde_json::to_string(&id).unwrap();

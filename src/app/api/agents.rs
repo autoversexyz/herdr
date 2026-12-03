@@ -320,6 +320,9 @@ impl App {
             Ok(resolved) => resolved,
             Err(err) => return encode_error_body(id, self.agent_target_error_body(err)),
         };
+        let Some(pane_id) = self.public_pane_id(resolved.ws_idx, resolved.pane_id) else {
+            return agent_not_found(id, &params.target);
+        };
         let Some((pane, workspace_id)) = self.lookup_runtime(resolved.ws_idx, resolved.pane_id)
         else {
             return agent_not_found(id, &params.target);
@@ -335,9 +338,7 @@ impl App {
             id,
             ResponseResult::PaneRead {
                 read: PaneReadResult {
-                    pane_id: self
-                        .public_pane_id(resolved.ws_idx, resolved.pane_id)
-                        .unwrap_or_else(|| params.target.clone()),
+                    pane_id,
                     workspace_id,
                     tab_id: self
                         .public_tab_id(resolved.ws_idx, resolved.tab_idx)
@@ -653,6 +654,10 @@ mod tests {
                 let original = ws.terminal_id(pane).unwrap().to_string();
                 let pane_id = app.public_pane_id(0, pane).unwrap();
                 app.state.ensure_test_terminals();
+                let root_terminal_id = app.state.workspaces[0].terminal_id(root).unwrap().clone();
+                let (root_runtime, mut root_input) = TerminalRuntime::test_with_channel(80, 24);
+                app.terminal_runtimes
+                    .insert(root_terminal_id.clone(), root_runtime);
                 if replaced {
                     // Keep the old terminal record and plant a colliding alias.
                     // Only the pane's current attachment may resolve the ID.
@@ -667,14 +672,23 @@ mod tests {
                     app.state.ensure_test_terminals();
                 }
                 let terminal_id = app.state.workspaces[0].terminal_id(pane).unwrap().clone();
-                let terminal = app.state.terminals.get_mut(&terminal_id).unwrap();
                 if matches!(method, "agent.prompt" | "agent.rename") {
-                    terminal.set_detected_state(Some(Agent::Claude), AgentState::Idle);
+                    for id in [&root_terminal_id, &terminal_id] {
+                        app.state
+                            .terminals
+                            .get_mut(id)
+                            .unwrap()
+                            .set_detected_state(Some(Agent::Claude), AgentState::Idle);
+                    }
                     if replaced {
-                        terminal.set_agent_name(original.clone());
+                        app.state
+                            .terminals
+                            .get_mut(&terminal_id)
+                            .unwrap()
+                            .set_agent_name(original.clone());
                     }
                 }
-                let original_name = terminal.agent_name.clone();
+                let original_name = app.state.terminals[&terminal_id].agent_name.clone();
                 let (runtime, mut input) = TerminalRuntime::test_with_channel(80, 24);
                 app.terminal_runtimes.insert(terminal_id.clone(), runtime);
 
@@ -728,6 +742,11 @@ mod tests {
                     result => panic!("unexpected {method} result: {result:?}"),
                 }
                 assert!(app.state.workspaces[0].pane_state(root).is_some());
+                assert_eq!(
+                    root_input.try_recv(),
+                    Err(tokio::sync::mpsc::error::TryRecvError::Empty),
+                    "{method} wrote to the root pane"
+                );
             }
         }
     }
@@ -1337,6 +1356,53 @@ mod tests {
             panic!("expected agent info response");
         };
         assert_eq!(agent.agent_status, AgentStatus::Idle);
+    }
+
+    #[test]
+    fn agent_start_and_rename_reserve_terminal_id_names() {
+        use crate::api::schema::ErrorResponse;
+
+        let mut app = app_with_agent();
+        let pane = app.state.workspaces[0].tabs[0].root_pane;
+        let pane_id = app.public_pane_id(0, pane).unwrap();
+        let started = app.handle_agent_start(
+            "start".into(),
+            AgentStartParams {
+                name: "term_1".into(),
+                kind: "pi".into(),
+                pane_id: pane_id.clone(),
+                args: Vec::new(),
+                timeout_ms: None,
+            },
+        );
+        let error: ErrorResponse = serde_json::from_str(&started).unwrap();
+        assert_eq!(error.error.code, "invalid_agent_name");
+
+        let terminal_id = app.state.workspaces[0].terminal_id(pane).unwrap().clone();
+        app.state
+            .terminals
+            .get_mut(&terminal_id)
+            .unwrap()
+            .set_detected_state(Some(Agent::Pi), AgentState::Idle);
+        let rename = |app: &mut App, name: &str| {
+            app.handle_agent_rename(
+                "rename".into(),
+                AgentRenameParams {
+                    target: pane_id.clone(),
+                    name: Some(name.into()),
+                },
+            )
+        };
+        let error: ErrorResponse = serde_json::from_str(&rename(&mut app, "term_1")).unwrap();
+        assert_eq!(error.error.code, "invalid_agent_name");
+
+        let success: SuccessResponse =
+            serde_json::from_str(&rename(&mut app, "term_reviewer")).unwrap();
+        assert!(matches!(success.result, ResponseResult::AgentInfo { .. }));
+        assert_eq!(
+            app.resolve_agent_target("term_reviewer").unwrap().pane_id,
+            pane
+        );
     }
 
     #[test]

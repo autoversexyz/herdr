@@ -232,7 +232,7 @@ impl App {
     pub(crate) fn pane_selection_text(
         &self,
         params: &PaneSelectionReadParams,
-    ) -> Result<String, (&'static str, String)> {
+    ) -> Result<(usize, PaneId, String), (&'static str, String)> {
         let Some((ws_idx, pane_id)) = self.parse_pane_id(&params.pane_id) else {
             return Err((
                 "pane_not_found",
@@ -269,7 +269,7 @@ impl App {
         if params.content_revision.is_some() && runtime.content_seq() != before {
             return Err(("stale_content", "pane content changed".to_owned()));
         }
-        Ok(text)
+        Ok((ws_idx, pane_id, text))
     }
 
     pub(super) fn handle_pane_selection_read(
@@ -278,13 +278,12 @@ impl App {
         params: PaneSelectionReadParams,
     ) -> String {
         match self.pane_selection_text(&params) {
-            Ok(text) => encode_success(
-                id,
-                ResponseResult::PaneSelection {
-                    pane_id: params.pane_id,
-                    text,
-                },
-            ),
+            Ok((ws_idx, pane_id, text)) => {
+                let Some(pane_id) = self.public_pane_id(ws_idx, pane_id) else {
+                    return pane_not_found(id, &params.pane_id);
+                };
+                encode_success(id, ResponseResult::PaneSelection { pane_id, text })
+            }
             Err((code, message)) => encode_error(id, code, message),
         }
     }
@@ -391,10 +390,13 @@ impl App {
         if params.content_revision.is_some() && after != before {
             return encode_error(id, "stale_content", "pane content changed");
         }
+        let Some(pane_id) = self.public_pane_id(ws_idx, pane_id) else {
+            return pane_not_found(id, &params.pane_id);
+        };
         encode_success(
             id,
             ResponseResult::PaneCopyMotion {
-                pane_id: params.pane_id,
+                pane_id,
                 cursor: crate::api::schema::PaneTextPoint {
                     row: target.row,
                     col: target.col,
@@ -459,6 +461,9 @@ impl App {
         if after != before || !after.is_multiple_of(2) {
             return encode_error(id, "stale_content", "pane content changed");
         }
+        let Some(pane_id) = self.public_pane_id(ws_idx, pane_id) else {
+            return pane_not_found(id, &params.pane_id);
+        };
         let matches = result
             .matches
             .into_iter()
@@ -476,7 +481,7 @@ impl App {
         encode_success(
             id,
             ResponseResult::PaneCopySearch {
-                pane_id: params.pane_id,
+                pane_id,
                 content_revision: after,
                 matches,
                 total: u64::try_from(result.total).unwrap_or(u64::MAX),
@@ -958,9 +963,9 @@ impl App {
         else {
             return encode_error(id, "pane_not_found", "source pane not found");
         };
-        let previous_pane_id = self
-            .public_pane_id(source_ws_idx, source_pane_id)
-            .unwrap_or_else(|| pane_id.clone());
+        let Some(previous_pane_id) = self.public_pane_id(source_ws_idx, source_pane_id) else {
+            return encode_error(id, "pane_not_found", "source pane not found");
+        };
         let previous_workspace_id = self.public_workspace_id(source_ws_idx);
         let Some(previous_tab_id) = self.public_tab_id(source_ws_idx, source_tab_idx) else {
             return encode_error(id, "tab_not_found", "source tab not found");
@@ -2569,7 +2574,10 @@ mod tests {
         runtime.test_process_pty_bytes(b"\r\nagent is still working");
         assert_ne!(runtime.content_seq(), revision);
         let mut params = PaneSelectionReadParams {
-            pane_id: public_pane_id.clone(),
+            pane_id: app.state.workspaces[0]
+                .terminal_id(pane_id)
+                .unwrap()
+                .to_string(),
             anchor: crate::api::schema::PaneTextPoint { row: 0, col: 0 },
             cursor: crate::api::schema::PaneTextPoint { row: 0, col: 4 },
             content_revision: Some(revision),
@@ -2608,7 +2616,10 @@ mod tests {
         let response = app.handle_pane_copy_motion(
             "req".into(),
             PaneCopyMotionParams {
-                pane_id: public_pane_id.clone(),
+                pane_id: app.state.workspaces[0]
+                    .terminal_id(pane_id)
+                    .unwrap()
+                    .to_string(),
                 cursor: crate::api::schema::PaneTextPoint { row: 0, col: 0 },
                 motion: PaneCopyMotion::NextWordStart,
                 content_revision: None,
@@ -2681,7 +2692,10 @@ mod tests {
         let response = app.handle_pane_copy_search(
             "req".into(),
             PaneCopySearchParams {
-                pane_id: public_pane_id.clone(),
+                pane_id: app.state.workspaces[0]
+                    .terminal_id(pane_id)
+                    .unwrap()
+                    .to_string(),
                 query: "alpha".into(),
                 direction: PaneCopySearchDirection::Forward,
                 cursor: PaneTextPoint { row: 0, col: 0 },
@@ -3409,7 +3423,7 @@ mod tests {
         let response = app.handle_pane_move(
             "req".into(),
             PaneMoveParams {
-                pane_id: previous_pane_id.clone(),
+                pane_id: source_terminal.to_string(),
                 destination: PaneMoveDestination::Tab {
                     tab_id: target_tab_id.clone(),
                     target_pane_id: Some(target_pane_id),

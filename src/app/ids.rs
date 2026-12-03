@@ -107,8 +107,7 @@ impl App {
 
     pub(crate) fn parse_pane_id(&self, id: &str) -> Option<(usize, crate::layout::PaneId)> {
         if TerminalId::matches_format(id) {
-            let target = self.resolve_terminal_target(id).ok()?;
-            return Some((target.ws_idx, target.pane_id));
+            return self.pane_holding_terminal(id);
         }
 
         if let Some(alias) = self.state.public_pane_id_aliases.get(id).copied() {

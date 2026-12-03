@@ -582,13 +582,15 @@ impl App {
         id: String,
         params: PluginPaneCloseParams,
     ) -> String {
-        let Some((_ws_idx, pane_id)) = self.parse_pane_id(&params.pane_id) else {
+        let Some((ws_idx, pane_id)) = self.parse_pane_id(&params.pane_id) else {
             return encode_error(id, "plugin_pane_not_found", "plugin pane not found");
         };
         if !self.state.plugin_panes.contains_key(&pane_id) {
             return encode_error(id, "plugin_pane_not_found", "plugin pane not found");
         }
-        let pane_id = params.pane_id;
+        let Some(pane_id) = self.public_pane_id(ws_idx, pane_id) else {
+            return encode_error(id, "plugin_pane_not_found", "plugin pane not found");
+        };
         if let Err(response) = self.close_pane(
             id.clone(),
             &crate::api::schema::PaneTarget {
@@ -3745,6 +3747,40 @@ command = ["sh", "-c", "echo ok"]
         assert!(app.state.plugin_panes.contains_key(&pane_other));
 
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn plugin_pane_close_by_terminal_id_returns_the_public_pane_id() {
+        let mut app = test_app();
+        app.state.workspaces = vec![crate::workspace::Workspace::test_new("plugin-close")];
+        app.state.ensure_test_terminals();
+        app.state.active = Some(0);
+        let pane_id = app.state.workspaces[0].tabs[0].root_pane;
+        let public_pane_id = app.public_pane_id(0, pane_id).unwrap();
+        let terminal_id = app.state.workspaces[0]
+            .terminal_id(pane_id)
+            .unwrap()
+            .to_string();
+        app.state.plugin_panes.insert(
+            pane_id,
+            crate::app::state::PluginPaneRecord {
+                plugin_id: "example.pane".into(),
+                entrypoint: "board".into(),
+            },
+        );
+
+        let response = app.handle_api_request(Request {
+            id: "close".into(),
+            method: Method::PluginPaneClose(PluginPaneCloseParams {
+                pane_id: terminal_id,
+            }),
+        });
+        assert_eq!(
+            response_result(&response),
+            ResponseResult::PluginPaneClosed {
+                pane_id: public_pane_id,
+            }
+        );
     }
 
     #[test]

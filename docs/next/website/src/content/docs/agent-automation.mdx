@@ -35,7 +35,7 @@ Use pane commands for shells, tests, servers, CI watchers, and other ordinary te
 
 ## Agent identity and launch
 
-A pane ID such as `w1:p2` identifies the terminal location. An agent name such as `reviewer` is a convenient alias for the current agent in that pane. Names must match `[a-z][a-z0-9_-]{0,31}` and be unique among live agents. The alias is cleared when that agent exits, is released, or is replaced; it does not permanently rename the pane.
+A pane ID such as `w1:p2` identifies the terminal location. An agent name such as `reviewer` is a convenient alias for the current agent in that pane. Names must match `[a-z][a-z0-9_-]{0,31}` and be unique among live agents. Names matching `term_[0-9a-f]+` are reserved for terminal IDs. The alias is cleared when that agent exits, is released, or is replaced; it does not permanently rename the pane.
 
 Agent commands accept either a unique live name or the pane ID that currently hosts the agent.
 

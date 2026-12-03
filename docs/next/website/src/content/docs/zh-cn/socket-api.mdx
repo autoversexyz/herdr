@@ -29,6 +29,8 @@ herdr api schema --output herdr-api.schema.json
 
 普通的 `herdr api schema` 打印简短摘要。`--json` 打印供工具使用的完整 JSON Schema,`--output PATH` 将该文档写入文件。schema 覆盖原始请求、成功响应、错误响应、发出的事件和订阅事件。
 
+如果运行中的服务器支持使用终端 ID 作为目标，`herdr status server --json` 会报告 `capabilities.terminal_targets: true`。对于 `pane.close`、`pane.send_keys` 或 `agent.start`，将活跃的 `terminal_id` 传给 `pane_id`；对于 `agent.prompt` 或 `agent.rename`，则传给 `target`。符合终端 ID 格式（`term_` 后跟小写十六进制数字）的目标只按终端 ID 解析。如果该终端已不再关联任何窗格，相应方法会返回现有的目标未找到错误。
+
 ## 你能控制什么
 
 socket API 可以:
