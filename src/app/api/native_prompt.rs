@@ -413,12 +413,15 @@ impl App {
                 "a complete bounded numbered menu or supported startup trust menu is required",
             );
         };
+        // The identity the caller decides on. Not `state_change_seq`: it advances
+        // while a menu stands unchanged (background work in auto mode), so a
+        // fingerprint holding it could never be echoed back (session-hygiene #439).
+        // The content seq below still guards the write itself.
         let binding = serde_json::json!({
             "terminal_id": agent.terminal_id,
             "pane_id": agent.pane_id,
             "agent": agent.agent,
-            "native_session": agent.agent_session,
-            "state_change_seq": agent.state_change_seq
+            "native_session": agent.agent_session
         });
         // A DSH fingerprint also binds the published request and its digest.
         let fingerprint = prompt_fingerprint(&binding, &full_screen, permission.as_ref());
@@ -1332,6 +1335,8 @@ mod tests {
             let expected = format!("{:x}", Sha256::digest(evidence.to_string().as_bytes()));
             assert_eq!(prompt["fingerprint"], expected);
             assert!(prompt.get("permission").is_none());
+            // An agent state change alone must not change the token (#439).
+            assert!(prompt["binding"].get("state_change_seq").is_none());
         }
     }
 }
